@@ -1,10 +1,11 @@
-"""PolyWeather Limit Hunter v2.1 — Streamlined Live Edition.
-Tinh gọn tối đa theo workflow thực chiến:
-- Chỉ giữ 2 tập Morning / Evening Cities, bỏ các nút Preset/Reset/Lưu thừa.
-- Mặc định sắp xếp Gần Resolve nhất, mặc định bật 'Chỉ kèo vào luôn', gỡ Max Spread & Ẩn đã hết hạn.
-- Gắn sẵn ví mặc định để tự đồng bộ OPEN (Polymarket Data API v2 Cursor-only) & cảnh báo trần vốn/sự kiện.
-- Giao diện kết quả tối giản, không dùng iframe (render cực nhanh, sửa dứt điểm lỗi khung viền rỗng),
-  bỏ Local/Copy Link/Net/1L=XW/Min, làm nổi bật badge GAP cạnh BUY NOW và nút Mở ↗ trực tiếp.
+"""PolyWeather Limit Hunter v2.3 — Clean Event-Check & Exact Bracket Holding Edition.
+Nâng cấp từ v2.1 & v2.2 theo phản hồi thực tế:
+1. Bỏ cơ chế tự check bằng CSS :visited -> giữ lại nút 'Checked ✔' thủ công (đánh dấu vàng trọn sự kiện rõ ràng, không phụ thuộc trình duyệt).
+2. Khớp vị thế OPEN trực tiếp theo token_id (Polymarket Data API v2 Cursor-only), tách rõ NO và YES:
+   - Hiển thị ĐÍCH DANH các ô nhiệt độ đang giữ ngay trên tiêu đề sự kiện (kể cả khi ô đó không nằm trong danh sách quét ra),
+     ví dụ: '🟢 HOLDING $83.7 • 2°C or below' hoặc '⚠️ VƯỢT TRẦN $191.8 • 8°C ($92), 9°C ($100)'.
+   - Tự động tô xanh toàn sự kiện khi ví đang giữ chiều NO; cảnh báo đỏ '⚠️ HOLD YES $XX • ...' nếu đang giữ chiều YES.
+3. Giữ nguyên giao diện tinh gọn không iframe, 2 tập Morning/Evening Cities, mặc định Chỉ kèo vào luôn, badge GAP nổi bật và nút Mở ↗.
 """
 from __future__ import annotations
 
@@ -25,7 +26,7 @@ import streamlit as st
 # ==========================================
 # CONSTANTS
 # ==========================================
-VERSION = "2.1"
+VERSION = "2.3"
 CONFIG_FILE = "config.json"
 GAMMA_URL = "https://gamma-api.polymarket.com/events/slug"
 CLOB_URL = "https://clob.polymarket.com"
@@ -108,7 +109,6 @@ DEFAULT_FAVORITE_CITIES = [
 ]
 
 DEFAULT_CONFIG: dict[str, Any] = {
-    # 1. Cài đặt Highest
     "scan_highest": True,
     "h_filter_no": True,
     "h_min_p_no": 80.0,
@@ -117,7 +117,6 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "h_gap_top_k": 2,
     "h_gap_value": 4,
 
-    # 2. Cài đặt Lowest
     "scan_lowest": True,
     "l_filter_no": True,
     "l_min_p_no": 80.0,
@@ -126,23 +125,19 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "l_gap_top_k": 1,
     "l_gap_value": 3,
 
-    # 3. Đồng bộ ví & Quản trị vốn
     "wallet_address": DEFAULT_WALLET,
     "max_event_cap_usd": 150.0,
     "min_depth_usd": 10.0,
     "only_buy_now": True,
 
-    # Dùng chung
     "selected_dates": ["Yesterday", "Today"],
     "selected_cities": DEFAULT_FAVORITE_CITIES.copy(),
     "excluded_cities": ["Lagos", "Hong Kong", "Jakarta", "Qingdao", "Denver"],
-    "ordered_markets": [],
-    "checked_markets": [],
 }
 
 
 # ==========================================
-# UTILITY: SAFE FLOAT
+# UTILITY HELPERS
 # ==========================================
 def sf(val: Any, default: float = 0.0) -> float:
     try:
@@ -154,6 +149,27 @@ def sf(val: Any, default: float = 0.0) -> float:
         return default
 
 
+def short_bracket_label(m: dict[str, Any]) -> str:
+    """Trả về tên gọn của ô nhiệt độ (vd: '2°C or below', '84-85°F', '9°C')."""
+    gtitle = str(m.get("groupItemTitle") or "").strip()
+    if gtitle:
+        return gtitle
+    q = str(m.get("question") or "").strip()
+    m_be = re.search(r"\bbe\s+(.+?)\s+on\s+", q, flags=re.IGNORECASE)
+    if m_be:
+        return m_be.group(1).strip()
+    return q[:28] if q else "?"
+
+
+def format_held_summary(items: list[tuple[str, float]]) -> str:
+    """Định dạng danh sách ô đang giữ để hiển thị gọn trên tiêu đề sự kiện."""
+    if not items:
+        return ""
+    if len(items) == 1:
+        return items[0][0]
+    return ", ".join(f"{lbl} (${cost:,.0f})" for lbl, cost in items)
+
+
 # ==========================================
 # OOP CLASS 1: QUẢN LÝ THỜI GIAN & DST (ZONEINFO)
 # ==========================================
@@ -162,7 +178,6 @@ class CityTimeManager:
 
     @classmethod
     def get_resolve_info(cls, city_name: str, date_str: str) -> tuple[float, str]:
-        """Trả về (seconds_left, countdown_display). Đã hết hạn -> (inf, 'Đã hết hạn')."""
         tz_name = CITY_TZ_MAP.get(city_name)
         if not tz_name:
             return float("inf"), ""
@@ -259,20 +274,19 @@ class StateManager:
 # OOP CLASS 3: ĐỒNG BỘ VÍ OPEN (DATA API V2 - CURSOR ONLY)
 # ==========================================
 class WalletExposureSync:
-    """Kéo vị thế OPEN chuẩn Polymarket Data API v2 (Cursor-only) để gắn nhãn HELD & cảnh báo trần sự kiện."""
+    """Kéo vị thế OPEN chuẩn Polymarket Data API v2 (Cursor-only), lập bản đồ thuần theo token_id."""
 
     @staticmethod
-    async def fetch_open_weather_exposure(
+    async def fetch_open_positions(
         session: aiohttp.ClientSession, wallet: str
-    ) -> tuple[dict[str, dict[str, float]], dict[str, float], str]:
+    ) -> tuple[dict[str, dict[str, float]], str]:
         addr = (wallet or "").strip()
         if not addr:
-            return {}, {}, ""
+            return {}, ""
         if not EVM_ADDR_RE.match(addr):
-            return {}, {}, "Địa chỉ ví không đúng định dạng EVM (0x + 40 ký tự hex)."
+            return {}, "Địa chỉ ví không đúng định dạng EVM (0x + 40 ký tự hex)."
 
         token_pos: dict[str, dict[str, float]] = {}
-        event_cost: dict[str, float] = {}
         cursor: str | None = None
         seen_cursors: set[str] = set()
         anchors = {"user": addr, "status": "OPEN"}
@@ -282,7 +296,7 @@ class WalletExposureSync:
                 params = {**anchors, "cursor": cursor} if cursor else {**anchors, "limit": 200}
                 async with session.get(DATA_API_V2_POS, params=params) as resp:
                     if resp.status != 200:
-                        return token_pos, event_cost, f"Data API v2 trả mã {resp.status}"
+                        return token_pos, f"Data API v2 trả mã {resp.status}"
                     payload = await resp.json()
 
                 batch = payload if isinstance(payload, list) else (payload.get("data") or payload.get("results") or [])
@@ -295,7 +309,6 @@ class WalletExposureSync:
 
                 for pos in batch:
                     tid = str(pos.get("token_id") or pos.get("asset") or pos.get("asset_id") or "").strip()
-                    ev_slug = str(pos.get("event_slug") or pos.get("eventSlug") or "").strip()
                     shares = sf(pos.get("current_size") or pos.get("size") or pos.get("total_size"))
                     avg_p = sf(pos.get("avg_price") or pos.get("avgPrice"))
                     cost = sf(
@@ -317,24 +330,22 @@ class WalletExposureSync:
                             "shares": prev["shares"] + shares,
                             "total_pnl": prev["total_pnl"] + total_pnl,
                         }
-                    if ev_slug and cost > 0:
-                        event_cost[ev_slug] = event_cost.get(ev_slug, 0.0) + cost
 
                 if not has_more or not nxt or nxt in seen_cursors:
                     break
                 seen_cursors.add(nxt)
                 cursor = nxt
 
-            return token_pos, event_cost, ""
+            return token_pos, ""
         except Exception as e:
-            return token_pos, event_cost, f"Lỗi đồng bộ ví v2: {e}"
+            return token_pos, f"Lỗi đồng bộ ví v2: {e}"
 
 
 # ==========================================
 # OOP CLASS 4: QUÉT & PHÂN TÍCH POLYMARKET
 # ==========================================
 class MarketScanner:
-    """Phân tích bracket, gọi Gamma + CLOB có retry/timeout, tính Gap chuẩn & thanh khoản USD thực."""
+    """Phân tích bracket, gọi Gamma + CLOB có retry/timeout, đối chiếu vị thế OPEN theo từng ô nhiệt độ."""
 
     @staticmethod
     def parse_val(title: str) -> float:
@@ -460,7 +471,6 @@ class MarketScanner:
         type_cfg: dict[str, Any],
         global_cfg: dict[str, Any],
         wallet_tokens: dict[str, dict[str, float]],
-        wallet_events: dict[str, float],
         matches_list: list[dict[str, Any]],
         status_log: list[dict[str, Any]],
     ) -> None:
@@ -484,9 +494,16 @@ class MarketScanner:
                 status_log.append({"city": city["name"], "type": m_type, "date": date_info["display"], "state": "NO_MARKET"})
                 return
 
+            sorted_markets = sorted(markets, key=lambda m: cls.parse_val(m.get("groupItemTitle") or m.get("question")))
+
             book_reqs: list[dict[str, str]] = []
             market_tokens: dict[str, tuple[str, str]] = {}
-            for m in markets:
+            ev_no_open_usd = 0.0
+            ev_yes_open_usd = 0.0
+            ev_held_no_items: list[tuple[str, float]] = []
+            ev_held_yes_items: list[tuple[str, float]] = []
+
+            for m in sorted_markets:
                 try:
                     tokens = json.loads(m.get("clobTokenIds", "[]"))
                 except Exception:
@@ -496,6 +513,17 @@ class MarketScanner:
                 yes_id, no_id = str(tokens[0]), str(tokens[1])
                 market_tokens[str(m.get("id"))] = (yes_id, no_id)
                 book_reqs.extend([{"token_id": yes_id}, {"token_id": no_id}])
+
+                # Ghi nhận ĐÍCH DANH từng ô nhiệt độ đang giữ trong sự kiện (theo thứ tự nhiệt độ)
+                lbl = short_bracket_label(m)
+                if no_id in wallet_tokens:
+                    c_no = wallet_tokens[no_id]["cost"]
+                    ev_no_open_usd += c_no
+                    ev_held_no_items.append((lbl, c_no))
+                if yes_id in wallet_tokens:
+                    c_yes = wallet_tokens[yes_id]["cost"]
+                    ev_yes_open_usd += c_yes
+                    ev_held_yes_items.append((lbl, c_yes))
 
             if not book_reqs:
                 status_log.append({"city": city["name"], "type": m_type, "date": date_info["display"], "state": "NO_MARKET"})
@@ -507,9 +535,7 @@ class MarketScanner:
                 return
 
             books = {str(b.get("asset_id")): b for b in books_data if isinstance(b, dict) and b.get("asset_id")}
-            sorted_markets = sorted(markets, key=lambda m: cls.parse_val(m.get("groupItemTitle") or m.get("question")))
 
-            # Luôn tính khoảng cách Gap (ngay cả khi tắt lọc Gap) để hiển thị badge GAP trên mọi kèo
             probs = [(i, cls.get_bracket_prob(m, books)) for i, m in enumerate(sorted_markets)]
             probs = [x for x in probs if x[1] > 0.0]
             probs.sort(key=lambda x: x[1], reverse=True)
@@ -517,7 +543,10 @@ class MarketScanner:
             top_bracket_indices = [x[0] for x in probs[:top_k]]
 
             min_depth_usd = sf(global_cfg.get("min_depth_usd"), 0.0)
-            ev_open_usd = wallet_events.get(str(event.get("slug", "")), 0.0)
+            ev_slug = str(event.get("slug", "")).strip()
+            event_url = f"https://polymarket.com/event/{ev_slug}"
+            ev_held_no_text = format_held_summary(ev_held_no_items)
+            ev_held_yes_text = format_held_summary(ev_held_yes_items)
 
             event_has_match = False
             for idx, m in enumerate(sorted_markets):
@@ -527,7 +556,7 @@ class MarketScanner:
                 tpair = market_tokens.get(str(m.get("id")))
                 if not tpair:
                     continue
-                _, no_id = tpair
+                yes_id, no_id = tpair
                 no_book = books.get(no_id, {})
 
                 parsed_bids = [
@@ -576,7 +605,6 @@ class MarketScanner:
                     elif best_bid_cents is not None:
                         is_match, matched_price_c, target_type = True, best_bid_cents, "LIMIT_BID"
                 else:
-                    # Không chặn Max Spread — ưu tiên khớp BUY NOW trong dải giá & đủ thanh khoản USD
                     if best_ask_cents is not None and (min_limit <= best_ask_cents <= max_limit) and cum_ask_usd_in_band >= min_depth_usd:
                         is_match, matched_price_c, target_type = True, best_ask_cents, "MARKET_BUY"
                     elif best_bid_cents is not None and (min_limit <= best_bid_cents < max_limit) and best_bid_usd >= min_depth_usd:
@@ -586,14 +614,16 @@ class MarketScanner:
                     continue
 
                 event_has_match = True
-                held_info = wallet_tokens.get(no_id)
-                held_usd = held_info["cost"] if held_info else 0.0
+                held_no_usd = wallet_tokens[no_id]["cost"] if no_id in wallet_tokens else 0.0
+                held_yes_usd = wallet_tokens[yes_id]["cost"] if yes_id in wallet_tokens else 0.0
+                mkt_slug = str(m.get("slug", "")).strip()
+                mkt_url = f"https://polymarket.com/event/{ev_slug}/{mkt_slug}" if (mkt_slug and mkt_slug != ev_slug) else event_url
 
                 matches_list.append({
                     "City": city["name"],
                     "Date": date_info["display"],
                     "Type": "Highest" if m_type == "highest" else "Lowest",
-                    "Market": m.get("groupItemTitle") or m.get("question"),
+                    "Market": short_bracket_label(m),
                     "NO_Bid_Display": f"{best_bid_cents:.1f}¢" if best_bid_cents is not None else "Trống",
                     "NO_Bid_USD": best_bid_usd,
                     "NO_Ask_Display": f"{best_ask_cents:.1f}¢" if best_ask_cents is not None else "Trống",
@@ -605,9 +635,13 @@ class MarketScanner:
                     "GapDist": min_gap_dist,
                     "SecondsUntilResolve": secs_left,
                     "TimeLeftDisplay": time_disp,
-                    "Held_USD": held_usd,
-                    "Event_Open_USD": ev_open_usd,
-                    "Link": f"https://polymarket.com/event/{event['slug']}/{m['slug']}",
+                    "Held_NO_USD": held_no_usd,
+                    "Held_YES_USD": held_yes_usd,
+                    "Event_NO_Open_USD": ev_no_open_usd,
+                    "Event_YES_Open_USD": ev_yes_open_usd,
+                    "Event_Held_NO_Text": ev_held_no_text,
+                    "Event_Held_YES_Text": ev_held_yes_text,
+                    "Link": mkt_url,
                     "EventTitle": f"{m_type.capitalize()} temperature in {city['name']} on {date_info['display']}?",
                 })
 
@@ -642,7 +676,7 @@ class MarketScanner:
         connector = aiohttp.TCPConnector(limit=DEFAULT_CONCURRENCY * 2)
 
         async with aiohttp.ClientSession(timeout=timeout, connector=connector) as session:
-            wallet_tokens, wallet_events, wallet_err = await WalletExposureSync.fetch_open_weather_exposure(
+            wallet_tokens, wallet_err = await WalletExposureSync.fetch_open_positions(
                 session, global_cfg.get("wallet_address", "")
             )
             tasks = []
@@ -654,12 +688,12 @@ class MarketScanner:
                     if highest_cfg["enabled"] and "highest" in m_types:
                         tasks.append(cls.check_event(
                             session, semaphore, city, d, "highest", highest_cfg,
-                            global_cfg, wallet_tokens, wallet_events, matches_list, status_log,
+                            global_cfg, wallet_tokens, matches_list, status_log,
                         ))
                     if lowest_cfg["enabled"] and "lowest" in m_types:
                         tasks.append(cls.check_event(
                             session, semaphore, city, d, "lowest", lowest_cfg,
-                            global_cfg, wallet_tokens, wallet_events, matches_list, status_log,
+                            global_cfg, wallet_tokens, matches_list, status_log,
                         ))
             await asyncio.gather(*tasks)
 
@@ -667,7 +701,7 @@ class MarketScanner:
 
 
 # ==========================================
-# HTML RENDER HELPER (KHÔNG IFRAME — RENDER TRỰC TIẾP)
+# HTML RENDER HELPER (KHÔNG IFRAME)
 # ==========================================
 def build_event_rows_html(event_markets: pd.DataFrame, row_class: str) -> str:
     rows_parts: list[str] = []
@@ -687,9 +721,14 @@ def build_event_rows_html(event_markets: pd.DataFrame, row_class: str) -> str:
             gap_cls = "pw-tag-gap-high" if g >= 5 else ("pw-tag-gap-mid" if g == 4 else "pw-tag-gap-low")
             gap_tag = f"<span class='pw-tag {gap_cls}'>📏 GAP {g}</span>"
 
-        held_tag = (
-            f"<span class='pw-tag pw-tag-held'>🟢 HELD ${row['Held_USD']:,.0f}</span>"
-            if sf(row.get("Held_USD")) > 0.01
+        held_no_tag = (
+            f"<span class='pw-tag pw-tag-held'>🟢 HELD NO ${row['Held_NO_USD']:,.0f}</span>"
+            if sf(row.get("Held_NO_USD")) > 0.01
+            else ""
+        )
+        held_yes_tag = (
+            f"<span class='pw-tag pw-tag-yeswarn'>⚠️ HELD YES ${row['Held_YES_USD']:,.0f}</span>"
+            if sf(row.get("Held_YES_USD")) > 0.01
             else ""
         )
 
@@ -699,7 +738,7 @@ def build_event_rows_html(event_markets: pd.DataFrame, row_class: str) -> str:
 
         rows_parts.append(
             f"<div class='pw-row {row_class}'>"
-            f"  <div class='pw-col-mkt'><span class='pw-mkt-name'>{mkt_label}</span>{target_tag}{gap_tag}{held_tag}</div>"
+            f"  <div class='pw-col-mkt'><span class='pw-mkt-name'>{mkt_label}</span>{target_tag}{gap_tag}{held_no_tag}{held_yes_tag}</div>"
             f"  <div class='pw-col-book'>"
             f"    <div class='pw-book-cell'>"
             f"      <div class='pw-pill-bid'>No Bid {row['NO_Bid_Display']}</div>"
@@ -755,6 +794,7 @@ st.markdown("""
     .pw-row-default { background-color: #170d12; border: 1px solid #3d1b2b; }
     .pw-row-ordered { background-color: #0d2a1a; border: 1px solid #3fb950; }
     .pw-row-checked { background-color: #211b0a; border: 1px solid #e3b341; }
+    .pw-row-yeswarn { background-color: #26121b; border: 1px solid #f43f5e; }
     .pw-col-mkt { flex: 2.3; display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
     .pw-mkt-name { color: #e6edf3; font-weight: 600; margin-right: 2px; }
     .pw-col-book { flex: 2.2; display: flex; gap: 12px; justify-content: center; align-items: center; }
@@ -771,6 +811,7 @@ st.markdown("""
     .pw-tag-gap-mid { background: #261c47; color: #a78bfa; border: 1px solid #a78bfa; }
     .pw-tag-gap-low { background: #3a2d0c; color: #fbbf24; border: 1px solid #fbbf24; }
     .pw-tag-held { background: #113a26; color: #4ade80; border: 1px solid #22c55e; }
+    .pw-tag-yeswarn { background: #490e15; color: #fda4af; border: 1px solid #f43f5e; }
     .pw-open-btn {
         background-color: #ec4899; color: white !important; padding: 6px 14px;
         border-radius: 6px; text-decoration: none !important; font-size: 0.84rem;
@@ -941,7 +982,6 @@ if st.session_state.scan_results is not None:
     if only_buy_now and not df.empty:
         df = df[df["TargetType"] == "MARKET_BUY"].copy()
 
-    # Mặc định duy nhất: Sắp xếp Gần Resolve nhất -> BUY NOW trước -> Giá khớp thấp trước
     if not df.empty:
         df["Priority"] = df["TargetType"].apply(lambda x: 0 if x == "MARKET_BUY" else 1)
         df = df.sort_values(by=["SecondsUntilResolve", "Priority", "MatchedPrice"], ascending=[True, True, True])
@@ -972,6 +1012,12 @@ if st.session_state.scan_results is not None:
         else:
             no_mkt_cities.append(c)
 
+    # Gộp danh sách sự kiện đang HOLD NO từ ví + đánh dấu Order thủ công
+    auto_held_titles: set[str] = set()
+    if not df.empty:
+        auto_held_titles = set(df.loc[df["Event_NO_Open_USD"] > 0.01, "EventTitle"].unique().tolist())
+    combined_ordered = list(dict.fromkeys(list(auto_held_titles) + list(st.session_state.ordered_markets)))
+
     col_title, col_badges = st.columns([1.7, 2.5])
     with col_title:
         badge_color = "#ec4899" if matched_cities_count > 0 else "#f85149"
@@ -983,14 +1029,14 @@ if st.session_state.scan_results is not None:
             f"<span style='background:#3a2d0c; color:#e3b341; padding:2px 8px; border-radius:8px; font-size:0.75rem'>🎯 {limit_cnt} Limit</span>",
             unsafe_allow_html=True,
         )
-        if st.session_state.ordered_markets:
+        if combined_ordered:
             ordered_summary = []
-            for item in st.session_state.ordered_markets:
+            for item in combined_ordered:
                 m_ord = re.search(r"(Highest|Lowest)\s+temperature\s+in\s+(.+?)\s+on\b", item)
                 ordered_summary.append(f"{m_ord.group(2)} ({m_ord.group(1)[:4].upper()})" if m_ord else item[:18] + "...")
-            st.markdown(f"<p style='color:#3fb950; font-size:0.85rem; margin-top:6px; margin-bottom:0;'><b>🟢 Ordered:</b> {', '.join(ordered_summary)}</p>", unsafe_allow_html=True)
+            st.markdown(f"<p style='color:#3fb950; font-size:0.85rem; margin-top:6px; margin-bottom:0;'><b>🟢 Holding / Ordered:</b> {', '.join(ordered_summary)}</p>", unsafe_allow_html=True)
         else:
-            st.markdown("<p style='color:#9d8590; font-size:0.85rem; margin-top:6px; margin-bottom:0;'><b>🟢 Ordered:</b> None</p>", unsafe_allow_html=True)
+            st.markdown("<p style='color:#9d8590; font-size:0.85rem; margin-top:6px; margin-bottom:0;'><b>🟢 Holding / Ordered:</b> None</p>", unsafe_allow_html=True)
 
     with col_badges:
         badges_html = ""
@@ -1018,8 +1064,12 @@ if st.session_state.scan_results is not None:
 
                 for event_title in city_results["EventTitle"].unique():
                     event_markets = city_results[city_results["EventTitle"] == event_title]
-                    time_left_str = event_markets.iloc[0]["TimeLeftDisplay"]
-                    ev_open_usd = sf(event_markets.iloc[0].get("Event_Open_USD"))
+                    first_row = event_markets.iloc[0]
+                    time_left_str = first_row["TimeLeftDisplay"]
+                    ev_no_usd = sf(first_row.get("Event_NO_Open_USD"))
+                    ev_yes_usd = sf(first_row.get("Event_YES_Open_USD"))
+                    ev_no_txt = html.escape(str(first_row.get("Event_Held_NO_Text") or ""))
+                    ev_yes_txt = html.escape(str(first_row.get("Event_Held_YES_Text") or ""))
 
                     if time_left_str:
                         t_style = (
@@ -1031,38 +1081,50 @@ if st.session_state.scan_results is not None:
                     else:
                         time_tag = ""
 
-                    exp_tag = ""
-                    if ev_open_usd > 0.01:
-                        over_cap = ev_open_usd >= max_event_cap_usd
+                    is_auto_held = ev_no_usd > 0.01
+                    is_manual_ordered = event_title in st.session_state.ordered_markets
+                    is_checked = event_title in st.session_state.checked_markets
+                    is_green = is_auto_held or is_manual_ordered
+
+                    status_badges = ""
+                    if is_auto_held:
+                        over_cap = ev_no_usd >= max_event_cap_usd
                         e_style = (
                             "background:#490e15; color:#fca5a5; border:1px solid #ef4444;"
                             if over_cap
-                            else "background:#113a26; color:#4ade80; border:1px solid #22c55e;"
+                            else "background:#14472c; color:#4ade80; border:1px solid #3fb950;"
                         )
-                        warn_ico = "⚠️ VƯỢT TRẦN " if over_cap else "💼 Ví đang giữ "
-                        exp_tag = f" &nbsp;<span style='{e_style} padding:2px 7px; border-radius:4px; font-size:0.74rem; font-weight:bold;'>{warn_ico}${ev_open_usd:,.1f}</span>"
+                        lbl_ico = "⚠️ VƯỢT TRẦN " if over_cap else "🟢 HOLDING "
+                        detail = f" • {ev_no_txt}" if ev_no_txt else ""
+                        status_badges += f" &nbsp;<span style='{e_style} padding:2px 7px; border-radius:4px; font-size:0.74rem; font-weight:bold;'>{lbl_ico}${ev_no_usd:,.1f}{detail}</span>"
+                    elif is_manual_ordered:
+                        status_badges += " &nbsp;<span style='background:#14472c; color:#3fb950; padding:2px 7px; border-radius:4px; font-size:0.74rem; font-weight:bold; border:1px solid #3fb950;'>🟢 ORDERED</span>"
 
-                    is_ordered = event_title in st.session_state.ordered_markets
-                    is_checked = event_title in st.session_state.checked_markets
+                    if is_checked:
+                        status_badges += " &nbsp;<span style='background:#3a2d0c; color:#e3b341; padding:2px 7px; border-radius:4px; font-size:0.74rem; font-weight:bold; border:1px solid #e3b341;'>🟡 CHECKED</span>"
 
-                    if is_ordered:
+                    if ev_yes_usd > 0.01:
+                        y_detail = f" • {ev_yes_txt}" if ev_yes_txt else ""
+                        status_badges += f" &nbsp;<span style='background:#490e15; color:#fda4af; padding:2px 7px; border-radius:4px; font-size:0.74rem; font-weight:bold; border:1px solid #f43f5e;'>⚠️ HOLD YES ${ev_yes_usd:,.1f}{y_detail}</span>"
+
+                    if is_green:
                         title_color = "#3fb950"
-                        badge = " &nbsp;<span style='background:#14472c; color:#3fb950; padding:2px 6px; border-radius:4px; font-size:0.74rem; font-weight:bold;'>🟢 ORDERED</span>"
                         row_class = "pw-row-ordered"
                     elif is_checked:
                         title_color = "#e3b341"
-                        badge = " &nbsp;<span style='background:#3a2d0c; color:#e3b341; padding:2px 6px; border-radius:4px; font-size:0.74rem; font-weight:bold;'>🟡 CHECKED</span>"
                         row_class = "pw-row-checked"
+                    elif ev_yes_usd > 0.01:
+                        title_color = "#fda4af"
+                        row_class = "pw-row-yeswarn"
                     else:
                         title_color = "#e6edf3"
-                        badge = ""
                         row_class = "pw-row-default"
 
                     title_col, check_btn_col, order_btn_col = st.columns([4.2, 0.9, 0.9], vertical_alignment="center")
                     with title_col:
                         st.markdown(
                             f"<div style='color:{title_color}; font-size:0.94rem; margin:4px 0; font-weight:bold;'>"
-                            f"{html.escape(event_title)}{time_tag}{exp_tag}{badge}</div>",
+                            f"{html.escape(event_title)}{time_tag}{status_badges}</div>",
                             unsafe_allow_html=True,
                         )
                     with check_btn_col:
@@ -1074,13 +1136,14 @@ if st.session_state.scan_results is not None:
                             use_container_width=True,
                         )
                     with order_btn_col:
-                        st.button(
-                            "Cancel Order" if is_ordered else "Order 🚀",
-                            key=f"btn_{event_title}",
-                            on_click=StateManager.toggle_ordered,
-                            args=(event_title,),
-                            use_container_width=True,
-                        )
+                        if not is_auto_held:
+                            st.button(
+                                "Cancel Order" if is_manual_ordered else "Order 🚀",
+                                key=f"btn_{event_title}",
+                                on_click=StateManager.toggle_ordered,
+                                args=(event_title,),
+                                use_container_width=True,
+                            )
 
                     st.markdown(build_event_rows_html(event_markets, row_class), unsafe_allow_html=True)
     else:
