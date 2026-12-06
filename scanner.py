@@ -1,12 +1,10 @@
-"""PolyWeather Limit Hunter v2.0 — Tail-Risk & Capital-Efficiency Edition.
-Nâng cấp dựa trên kiểm toán 4 trục ví thực tế (HoangSon2.csv) & quy chuẩn Polymarket Data API v2:
-1. Vá 5 lỗi cốt lõi: get_bracket_prob() hợp nhất sổ lệnh YES/NO (bảo vệ Gap Filter), lọc market closed/inactive,
-   parse_val() chống dính ngày trong tháng, ZoneInfo tự động DST + mốc ngày VN (UTC+7), Depth tính đúng USD (size * price).
-2. Tối ưu mạng & UI: aiohttp timeout + retry 429, tách lỗi theo (city, date, type), gộp render HTML theo từng sự kiện
-   (1 iframe/sự kiện thay vì 1 iframe/dòng) + clipboard API chuẩn.
-3. Quản trị vốn & Hiệu suất (0 API phát sinh): hiển thị Local Time, Net ROI sau phí Taker Weather 1%, Daily Yield (%/ngày),
-   tỷ lệ bù lỗ (1L = XW) và cảnh báo Dust / Min-size cho kèo 99.9¢.
-4. Đồng bộ ví trực tiếp (Tùy chọn, Data API v2 Cursor-only): tự gắn nhãn vị thế OPEN đang giữ & cảnh báo vượt trần vốn/sự kiện.
+"""PolyWeather Limit Hunter v2.1 — Streamlined Live Edition.
+Tinh gọn tối đa theo workflow thực chiến:
+- Chỉ giữ 2 tập Morning / Evening Cities, bỏ các nút Preset/Reset/Lưu thừa.
+- Mặc định sắp xếp Gần Resolve nhất, mặc định bật 'Chỉ kèo vào luôn', gỡ Max Spread & Ẩn đã hết hạn.
+- Gắn sẵn ví mặc định để tự đồng bộ OPEN (Polymarket Data API v2 Cursor-only) & cảnh báo trần vốn/sự kiện.
+- Giao diện kết quả tối giản, không dùng iframe (render cực nhanh, sửa dứt điểm lỗi khung viền rỗng),
+  bỏ Local/Copy Link/Net/1L=XW/Min, làm nổi bật badge GAP cạnh BUY NOW và nút Mở ↗ trực tiếp.
 """
 from __future__ import annotations
 
@@ -27,14 +25,14 @@ import streamlit as st
 # ==========================================
 # CONSTANTS
 # ==========================================
-VERSION = "2.0"
+VERSION = "2.1"
 CONFIG_FILE = "config.json"
 GAMMA_URL = "https://gamma-api.polymarket.com/events/slug"
 CLOB_URL = "https://clob.polymarket.com"
 DATA_API_V2_POS = "https://data-api.polymarket.com/v2/positions"
 
+DEFAULT_WALLET = os.getenv("DEFAULT_WALLET", "0x474d6503cd4867d611b012ed6c8a6faaaf5e6b5f")
 DEFAULT_CONCURRENCY = 16
-WEATHER_TAKER_FEE_RATE = 0.01  # Phí Taker danh mục Weather: C * 0.01 * p * (1 - p)
 VN_TZ = timezone(timedelta(hours=7))
 EVM_ADDR_RE = re.compile(r"^0x[a-fA-F0-9]{40}$")
 
@@ -110,7 +108,7 @@ DEFAULT_FAVORITE_CITIES = [
 ]
 
 DEFAULT_CONFIG: dict[str, Any] = {
-    # 1. Cài đặt Highest (giữ sàn bảo thủ 80c theo dữ liệu kiểm định: <80c lỗ -16.9%)
+    # 1. Cài đặt Highest
     "scan_highest": True,
     "h_filter_no": True,
     "h_min_p_no": 80.0,
@@ -128,13 +126,11 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "l_gap_top_k": 1,
     "l_gap_value": 3,
 
-    # 3. Quản trị rủi ro & Đồng bộ ví (tùy chọn)
-    "wallet_address": "",
+    # 3. Đồng bộ ví & Quản trị vốn
+    "wallet_address": DEFAULT_WALLET,
     "max_event_cap_usd": 150.0,
     "min_depth_usd": 10.0,
-    "max_spread_cents": 20.0,
-    "hide_expired": False,
-    "sort_mode": "Gần Resolve nhất",
+    "only_buy_now": True,
 
     # Dùng chung
     "selected_dates": ["Yesterday", "Today"],
@@ -162,47 +158,41 @@ def sf(val: Any, default: float = 0.0) -> float:
 # OOP CLASS 1: QUẢN LÝ THỜI GIAN & DST (ZONEINFO)
 # ==========================================
 class CityTimeManager:
-    """Quản lý múi giờ IANA (tự động DST), giờ địa phương và đếm ngược đến 23:59:59 địa phương."""
+    """Quản lý múi giờ IANA (tự động DST) và đếm ngược đến 23:59:59 địa phương."""
 
     @classmethod
-    def get_resolve_info(cls, city_name: str, date_str: str) -> tuple[float, str, str]:
-        """
-        Trả về (seconds_left, countdown_display, local_clock_str).
-        Nếu đã hết hạn: seconds_left = float('inf') để đẩy xuống cuối khi sort gần resolve nhất.
-        """
+    def get_resolve_info(cls, city_name: str, date_str: str) -> tuple[float, str]:
+        """Trả về (seconds_left, countdown_display). Đã hết hạn -> (inf, 'Đã hết hạn')."""
         tz_name = CITY_TZ_MAP.get(city_name)
         if not tz_name:
-            return float("inf"), "", ""
-
+            return float("inf"), ""
         try:
             tz = ZoneInfo(tz_name)
             city_now = datetime.now(timezone.utc).astimezone(tz)
-            local_clock = city_now.strftime("%H:%M")
-
             td = datetime.strptime(date_str, "%d/%m/%Y")
             resolve_time = datetime(td.year, td.month, td.day, 23, 59, 59, tzinfo=tz)
 
             total_seconds = (resolve_time - city_now).total_seconds()
             if total_seconds <= 0:
-                return float("inf"), "Đã hết hạn", local_clock
+                return float("inf"), "Đã hết hạn"
 
             hours = int(total_seconds // 3600)
             minutes = int((total_seconds % 3600) // 60)
             disp = f"còn {hours}h {minutes:02d}m" if hours > 0 else f"còn {minutes}m"
-            return total_seconds, disp, local_clock
+            return total_seconds, disp
         except Exception:
-            return float("inf"), "", ""
+            return float("inf"), ""
 
 
 # ==========================================
-# OOP CLASS 2: QUẢN LÝ CẤU HÌNH VÀ STATE
+# OOP CLASS 2: QUẢN LÝ CỜ CHECKED / ORDERED TRONG PHIÊN
 # ==========================================
-class ConfigManager:
-    """Nạp/lưu config.json, tự động dọn cờ ngày cũ (>2 ngày) và cập nhật session_state."""
+class StateManager:
+    """Lưu cờ Checked/Ordered tự động vào config.json và tự dọn cờ ngày cũ (>1 ngày)."""
 
     @staticmethod
     def _prune_old_flags(flags: list[str]) -> list[str]:
-        cutoff = (datetime.now(VN_TZ) - timedelta(days=2)).date()
+        cutoff = (datetime.now(VN_TZ) - timedelta(days=1)).date()
         kept: list[str] = []
         for title in flags:
             m = re.search(r"on\s+(\d{2}/\d{2}/\d{4})", str(title))
@@ -218,70 +208,63 @@ class ConfigManager:
         return kept
 
     @classmethod
-    def load_saved_config(cls) -> dict[str, Any]:
-        cfg = json.loads(json.dumps(DEFAULT_CONFIG))
+    def load_flags(cls) -> tuple[list[str], list[str]]:
         if os.path.exists(CONFIG_FILE):
             try:
                 with open(CONFIG_FILE, "r", encoding="utf-8") as f:
                     saved = json.load(f)
                 if isinstance(saved, dict):
-                    cfg.update(saved)
+                    return (
+                        cls._prune_old_flags(saved.get("ordered_markets", [])),
+                        cls._prune_old_flags(saved.get("checked_markets", [])),
+                    )
             except Exception:
                 pass
-        cfg["ordered_markets"] = cls._prune_old_flags(cfg.get("ordered_markets", []))
-        cfg["checked_markets"] = cls._prune_old_flags(cfg.get("checked_markets", []))
-        return cfg
+        return [], []
 
     @staticmethod
-    def save_config_to_file(cfg: dict[str, Any]) -> None:
+    def _save_flags() -> None:
         try:
+            payload = {
+                "ordered_markets": list(st.session_state.ordered_markets),
+                "checked_markets": list(st.session_state.checked_markets),
+            }
             with open(CONFIG_FILE, "w", encoding="utf-8") as f:
-                json.dump(cfg, f, ensure_ascii=False, indent=2)
-        except Exception as e:
-            st.error(f"Lỗi khi lưu cấu hình: {e}")
+                json.dump(payload, f, ensure_ascii=False, indent=2)
+        except Exception:
+            pass
 
     @classmethod
-    def toggle_ordered_status(cls, event_title: str) -> None:
+    def toggle_ordered(cls, event_title: str) -> None:
         if event_title in st.session_state.ordered_markets:
             st.session_state.ordered_markets.remove(event_title)
         else:
             st.session_state.ordered_markets.append(event_title)
             if event_title in st.session_state.checked_markets:
                 st.session_state.checked_markets.remove(event_title)
-        cls._sync_flags()
+        cls._save_flags()
 
     @classmethod
-    def toggle_checked_status(cls, event_title: str) -> None:
+    def toggle_checked(cls, event_title: str) -> None:
         if event_title in st.session_state.checked_markets:
             st.session_state.checked_markets.remove(event_title)
         else:
             st.session_state.checked_markets.append(event_title)
             if event_title in st.session_state.ordered_markets:
                 st.session_state.ordered_markets.remove(event_title)
-        cls._sync_flags()
-
-    @classmethod
-    def clear_all_flags(cls) -> None:
-        st.session_state.ordered_markets = []
-        st.session_state.checked_markets = []
-        cls._sync_flags()
-
-    @classmethod
-    def _sync_flags(cls) -> None:
-        if "current_config" in st.session_state:
-            st.session_state.current_config["ordered_markets"] = list(st.session_state.ordered_markets)
-            st.session_state.current_config["checked_markets"] = list(st.session_state.checked_markets)
-            cls.save_config_to_file(st.session_state.current_config)
+        cls._save_flags()
 
 
 # ==========================================
 # OOP CLASS 3: ĐỒNG BỘ VÍ OPEN (DATA API V2 - CURSOR ONLY)
 # ==========================================
 class WalletExposureSync:
-    """Kéo vị thế OPEN chuẩn Polymarket Data API v2 (Cursor-only) để tự đánh dấu kèo đang giữ & tổng vốn/sự kiện."""
+    """Kéo vị thế OPEN chuẩn Polymarket Data API v2 (Cursor-only) để gắn nhãn HELD & cảnh báo trần sự kiện."""
 
     @staticmethod
-    async def fetch_open_weather_exposure(session: aiohttp.ClientSession, wallet: str) -> tuple[dict[str, dict[str, float]], dict[str, float], str]:
+    async def fetch_open_weather_exposure(
+        session: aiohttp.ClientSession, wallet: str
+    ) -> tuple[dict[str, dict[str, float]], dict[str, float], str]:
         addr = (wallet or "").strip()
         if not addr:
             return {}, {}, ""
@@ -295,7 +278,7 @@ class WalletExposureSync:
         anchors = {"user": addr, "status": "OPEN"}
 
         try:
-            for _ in range(10):  # Giới hạn an toàn tối đa 10 trang OPEN
+            for _ in range(10):
                 params = {**anchors, "cursor": cursor} if cursor else {**anchors, "limit": 200}
                 async with session.get(DATA_API_V2_POS, params=params) as resp:
                     if resp.status != 200:
@@ -313,9 +296,14 @@ class WalletExposureSync:
                 for pos in batch:
                     tid = str(pos.get("token_id") or pos.get("asset") or pos.get("asset_id") or "").strip()
                     ev_slug = str(pos.get("event_slug") or pos.get("eventSlug") or "").strip()
-                    shares = sf(pos.get("current_size") or pos.get("size"))
+                    shares = sf(pos.get("current_size") or pos.get("size") or pos.get("total_size"))
                     avg_p = sf(pos.get("avg_price") or pos.get("avgPrice"))
-                    cost = sf(pos.get("initial_value") or pos.get("initialValue"))
+                    cost = sf(
+                        pos.get("entry_cost_usdc")
+                        or pos.get("total_cost_usdc")
+                        or pos.get("initial_value")
+                        or pos.get("initialValue")
+                    )
                     if cost <= 0 and shares > 0 and avg_p > 0:
                         cost = shares * avg_p
                     realized = sf(pos.get("realized_pnl") or pos.get("realizedPnl"))
@@ -346,14 +334,13 @@ class WalletExposureSync:
 # OOP CLASS 4: QUÉT & PHÂN TÍCH POLYMARKET
 # ==========================================
 class MarketScanner:
-    """Phân tích bracket, gọi Gamma + CLOB có retry/timeout, tính thanh khoản USD & hiệu suất vốn."""
+    """Phân tích bracket, gọi Gamma + CLOB có retry/timeout, tính Gap chuẩn & thanh khoản USD thực."""
 
     @staticmethod
     def parse_val(title: str) -> float:
         if not title:
             return 0.0
         text = str(title).lower()
-        # Xóa trọn cụm ngày tháng ("on december 6, 2026" hoặc "december 6") để không bắt nhầm ngày thành nhiệt độ
         text = re.sub(rf"\b(?:on\s+)?(?:{MONTH_PATTERN})\s+\d{{1,2}}(?:st|nd|rd|th)?(?:,?\s*\d{{4}})?\b", "", text)
         text = re.sub(r"\b\d{4}\b", "", text)
 
@@ -375,7 +362,6 @@ class MarketScanner:
     @staticmethod
     def get_target_dates(selected_date_labels: list[str] | str) -> list[dict[str, str]]:
         dates: list[dict[str, str]] = []
-        # Neo theo giờ VN (UTC+7) để deploy lên Streamlit Cloud (UTC) không bị lệch ngày Today/Yesterday
         now_vn = datetime.now(VN_TZ)
         label_map = {
             "Yesterday": -1,
@@ -410,34 +396,20 @@ class MarketScanner:
 
     @classmethod
     def get_bracket_prob(cls, m: dict[str, Any], books: dict[str, dict[str, Any]]) -> float:
-        """
-        VÁ LỖI NGHIÊM TRỌNG #1: Hợp nhất sổ lệnh bù nhau YES & NO trước khi chấm xác suất đỉnh cho Gap Filter.
-        Tuyệt đối không dùng đơn lẻ min(y_asks) khi không có y_bids (tránh ô đuôi chết chiếm Top K).
-        """
+        """Hợp nhất sổ lệnh bù nhau YES & NO trước khi chấm xác suất đỉnh cho Gap Filter."""
         try:
             tokens = json.loads(m.get("clobTokenIds", "[]"))
             if len(tokens) >= 2:
                 yes_book = books.get(tokens[0], {})
                 no_book = books.get(tokens[1], {})
 
-                y_bids = [sf(b.get("price"), -1.0) for b in yes_book.get("bids", []) if "price" in b]
-                y_asks = [sf(a.get("price"), -1.0) for a in yes_book.get("asks", []) if "price" in a]
-                n_bids = [sf(b.get("price"), -1.0) for b in no_book.get("bids", []) if "price" in b]
-                n_asks = [sf(a.get("price"), -1.0) for a in no_book.get("asks", []) if "price" in a]
+                y_bids = [p for b in yes_book.get("bids", []) if 0.0 < (p := sf(b.get("price"), -1.0)) < 1.0]
+                y_asks = [p for a in yes_book.get("asks", []) if 0.0 < (p := sf(a.get("price"), -1.0)) < 1.0]
+                n_bids = [p for b in no_book.get("bids", []) if 0.0 < (p := sf(b.get("price"), -1.0)) < 1.0]
+                n_asks = [p for a in no_book.get("asks", []) if 0.0 < (p := sf(a.get("price"), -1.0)) < 1.0]
 
-                y_bids = [p for p in y_bids if 0.0 < p < 1.0]
-                y_asks = [p for p in y_asks if 0.0 < p < 1.0]
-                n_bids = [p for p in n_bids if 0.0 < p < 1.0]
-                n_asks = [p for p in n_asks if 0.0 < p < 1.0]
-
-                eff_yes_bid = max(
-                    max(y_bids) if y_bids else 0.0,
-                    (1.0 - min(n_asks)) if n_asks else 0.0,
-                )
-                eff_yes_ask = min(
-                    min(y_asks) if y_asks else 1.0,
-                    (1.0 - max(n_bids)) if n_bids else 1.0,
-                )
+                eff_yes_bid = max(max(y_bids) if y_bids else 0.0, (1.0 - min(n_asks)) if n_asks else 0.0)
+                eff_yes_ask = min(min(y_asks) if y_asks else 1.0, (1.0 - max(n_bids)) if n_bids else 1.0)
 
                 if eff_yes_bid > 0.0 and eff_yes_ask >= eff_yes_bid and (eff_yes_ask - eff_yes_bid) <= 0.25:
                     return ((eff_yes_bid + eff_yes_ask) / 2.0) * 100.0
@@ -447,19 +419,7 @@ class MarketScanner:
             pass
 
         gamma_p = cls._parse_outcome_yes_prob(m)
-        if gamma_p >= 0.0:
-            return gamma_p
-        return 0.0
-
-    @staticmethod
-    def _calc_net_roi_pct(price_prob: float, is_taker: bool) -> float:
-        """Tính % lãi ròng / vốn gốc nếu thắng ở mức giá price_prob (trừ 1% Taker Weather nếu Mua ngay)."""
-        if not (0.0 < price_prob < 1.0):
-            return 0.0
-        gross_profit = 1.0 - price_prob
-        fee = (WEATHER_TAKER_FEE_RATE * price_prob * (1.0 - price_prob)) if is_taker else 0.0
-        net_profit = gross_profit - fee
-        return (net_profit / price_prob) * 100.0
+        return gamma_p if gamma_p >= 0.0 else 0.0
 
     @staticmethod
     async def _request_json(
@@ -506,10 +466,7 @@ class MarketScanner:
     ) -> None:
         async with semaphore:
             slug = f"{m_type}-temperature-in-{city['polymarketCity']}-on-{date_info['slug']}"
-            secs_left, time_disp, local_clock = CityTimeManager.get_resolve_info(city["name"], date_info["display"])
-            if global_cfg.get("hide_expired", False) and secs_left == float("inf"):
-                status_log.append({"city": city["name"], "type": m_type, "date": date_info["display"], "state": "EXPIRED"})
-                return
+            secs_left, time_disp = CityTimeManager.get_resolve_info(city["name"], date_info["display"])
 
             status_code, event = await cls._request_json(session, "GET", f"{GAMMA_URL}/{slug}")
             if status_code == 404:
@@ -518,7 +475,6 @@ class MarketScanner:
             if status_code != 200 or not isinstance(event, dict):
                 status_log.append({"city": city["name"], "type": m_type, "date": date_info["display"], "state": "API_ERROR"})
                 return
-
             if event.get("closed") is True:
                 status_log.append({"city": city["name"], "type": m_type, "date": date_info["display"], "state": "CLOSED"})
                 return
@@ -553,40 +509,35 @@ class MarketScanner:
             books = {str(b.get("asset_id")): b for b in books_data if isinstance(b, dict) and b.get("asset_id")}
             sorted_markets = sorted(markets, key=lambda m: cls.parse_val(m.get("groupItemTitle") or m.get("question")))
 
-            # Tính Top K bracket đỉnh nhiệt độ bằng xác suất đã vá lỗi
-            top_bracket_indices: list[int] = []
-            if type_cfg.get("gap_filter_enabled", False):
-                probs = [(i, cls.get_bracket_prob(m, books)) for i, m in enumerate(sorted_markets)]
-                probs = [x for x in probs if x[1] > 0.0]
-                probs.sort(key=lambda x: x[1], reverse=True)
-                top_k = int(type_cfg.get("gap_top_k", 2))
-                top_bracket_indices = [x[0] for x in probs[:top_k]]
+            # Luôn tính khoảng cách Gap (ngay cả khi tắt lọc Gap) để hiển thị badge GAP trên mọi kèo
+            probs = [(i, cls.get_bracket_prob(m, books)) for i, m in enumerate(sorted_markets)]
+            probs = [x for x in probs if x[1] > 0.0]
+            probs.sort(key=lambda x: x[1], reverse=True)
+            top_k = int(type_cfg.get("gap_top_k", 2))
+            top_bracket_indices = [x[0] for x in probs[:top_k]]
 
             min_depth_usd = sf(global_cfg.get("min_depth_usd"), 0.0)
-            max_spread_c = sf(global_cfg.get("max_spread_cents"), 100.0)
             ev_open_usd = wallet_events.get(str(event.get("slug", "")), 0.0)
-            days_left = max(secs_left / 86400.0, 0.25) if secs_left != float("inf") else 0.25
 
             event_has_match = False
             for idx, m in enumerate(sorted_markets):
-                # VÁ LỖI #2: Bỏ qua market đã đóng / ngừng nhận lệnh
                 if m.get("closed") is True or m.get("active") is False or m.get("acceptingOrders") is False:
                     continue
 
                 tpair = market_tokens.get(str(m.get("id")))
                 if not tpair:
                     continue
-                yes_id, no_id = tpair
+                _, no_id = tpair
                 no_book = books.get(no_id, {})
 
-                # Tính giá và thanh khoản ĐÚNG USD (size * price)
-                n_bids = no_book.get("bids", []) or []
-                n_asks = no_book.get("asks", []) or []
-
-                parsed_bids = [(sf(b.get("price"), -1.0), sf(b.get("size"), 0.0)) for b in n_bids]
-                parsed_bids = [(p, sz) for p, sz in parsed_bids if 0.0 < p < 1.0 and sz > 0.0]
-                parsed_asks = [(sf(a.get("price"), -1.0), sf(a.get("size"), 0.0)) for a in n_asks]
-                parsed_asks = [(p, sz) for p, sz in parsed_asks if 0.0 < p < 1.0 and sz > 0.0]
+                parsed_bids = [
+                    (p, sz) for b in (no_book.get("bids", []) or [])
+                    if 0.0 < (p := sf(b.get("price"), -1.0)) < 1.0 and (sz := sf(b.get("size"), 0.0)) > 0.0
+                ]
+                parsed_asks = [
+                    (p, sz) for a in (no_book.get("asks", []) or [])
+                    if 0.0 < (p := sf(a.get("price"), -1.0)) < 1.0 and (sz := sf(a.get("size"), 0.0)) > 0.0
+                ]
 
                 best_no_bid = max((p for p, _ in parsed_bids), default=None)
                 best_no_ask = min((p for p, _ in parsed_asks), default=None)
@@ -597,7 +548,6 @@ class MarketScanner:
                 best_bid_cents = round(best_no_bid * 100.0, 2) if best_no_bid is not None else None
                 best_ask_cents = round(best_no_ask * 100.0, 2) if best_no_ask is not None else None
 
-                # Cộng dồn độ sâu Ask USD trong toàn bộ dải [min_limit, max_limit]
                 min_limit = sf(type_cfg.get("min_p_no"), 80.0)
                 max_limit = sf(type_cfg.get("max_p_no"), 99.9)
                 cum_ask_usd_in_band = sum(
@@ -605,67 +555,37 @@ class MarketScanner:
                     if (min_limit / 100.0 - 1e-6) <= p <= (max_limit / 100.0 + 1e-6)
                 )
 
-                spread_val: float | None = None
                 if best_no_ask is not None and best_no_bid is not None:
                     spread_val = round((best_no_ask - best_no_bid) * 100.0, 1)
                     spread_str = f"Spread {spread_val:.1f}¢"
                 else:
                     spread_str = "Spread —"
 
-                # Gap Filter
-                pass_gap = True
-                min_gap_dist = None
-                if top_bracket_indices:
-                    min_gap_dist = min(abs(idx - ref_idx) for ref_idx in top_bracket_indices)
-                    if type_cfg.get("gap_filter_enabled", True):
-                        gap_distance = int(type_cfg.get("gap_value", 4))
-                        if min_gap_dist <= gap_distance:
-                            pass_gap = False
-                if not pass_gap:
-                    continue
+                min_gap_dist = min((abs(idx - ref_idx) for ref_idx in top_bracket_indices), default=None)
+                if type_cfg.get("gap_filter_enabled", True) and min_gap_dist is not None:
+                    if min_gap_dist <= int(type_cfg.get("gap_value", 4)):
+                        continue
 
-                # Logic lọc giá minh bạch (fix lỗi tắt checkbox bị về 0 & tách max_spread rõ ràng)
                 is_match = False
                 matched_price_c = 100.0
                 target_type = "LIMIT_BID"
-                eff_depth_usd = 0.0
 
                 if not type_cfg.get("filter_no", True):
                     if best_ask_cents is not None:
-                        is_match = True
-                        matched_price_c = best_ask_cents
-                        target_type = "MARKET_BUY"
-                        eff_depth_usd = best_ask_usd
+                        is_match, matched_price_c, target_type = True, best_ask_cents, "MARKET_BUY"
                     elif best_bid_cents is not None:
-                        is_match = True
-                        matched_price_c = best_bid_cents
-                        target_type = "LIMIT_BID"
-                        eff_depth_usd = best_bid_usd
+                        is_match, matched_price_c, target_type = True, best_bid_cents, "LIMIT_BID"
                 else:
-                    spread_ok = (spread_val is None) or (spread_val <= max_spread_c)
-                    if spread_ok:
-                        if best_ask_cents is not None and (min_limit <= best_ask_cents <= max_limit) and cum_ask_usd_in_band >= min_depth_usd:
-                            is_match = True
-                            matched_price_c = best_ask_cents
-                            target_type = "MARKET_BUY"
-                            eff_depth_usd = cum_ask_usd_in_band
-                        elif best_bid_cents is not None and (min_limit <= best_bid_cents < max_limit) and best_bid_usd >= min_depth_usd:
-                            is_match = True
-                            matched_price_c = best_bid_cents
-                            target_type = "LIMIT_BID"
-                            eff_depth_usd = best_bid_usd
+                    # Không chặn Max Spread — ưu tiên khớp BUY NOW trong dải giá & đủ thanh khoản USD
+                    if best_ask_cents is not None and (min_limit <= best_ask_cents <= max_limit) and cum_ask_usd_in_band >= min_depth_usd:
+                        is_match, matched_price_c, target_type = True, best_ask_cents, "MARKET_BUY"
+                    elif best_bid_cents is not None and (min_limit <= best_bid_cents < max_limit) and best_bid_usd >= min_depth_usd:
+                        is_match, matched_price_c, target_type = True, best_bid_cents, "LIMIT_BID"
 
                 if not is_match:
                     continue
 
                 event_has_match = True
-                is_taker = (target_type == "MARKET_BUY")
-                entry_prob = matched_price_c / 100.0
-                net_roi_pct = cls._calc_net_roi_pct(entry_prob, is_taker=is_taker)
-                daily_yield_pct = net_roi_pct / days_left
-                loss_to_win_ratio = (100.0 / net_roi_pct) if net_roi_pct > 0 else 9999.0
-                min_usd_for_5c = (5.0 / net_roi_pct) if net_roi_pct > 0 else 999.0
-
                 held_info = wallet_tokens.get(no_id)
                 held_usd = held_info["cost"] if held_info else 0.0
 
@@ -679,18 +599,12 @@ class MarketScanner:
                     "NO_Ask_Display": f"{best_ask_cents:.1f}¢" if best_ask_cents is not None else "Trống",
                     "NO_Ask_USD": best_ask_usd,
                     "Cum_Ask_Band_USD": cum_ask_usd_in_band,
-                    "Eff_Depth_USD": eff_depth_usd,
                     "Spread_Display": spread_str,
                     "MatchedPrice": matched_price_c,
                     "TargetType": target_type,
-                    "NetROI_Pct": net_roi_pct,
-                    "DailyYield_Pct": daily_yield_pct,
-                    "LossWinRatio": loss_to_win_ratio,
-                    "MinUSD_5c": min_usd_for_5c,
                     "GapDist": min_gap_dist,
                     "SecondsUntilResolve": secs_left,
                     "TimeLeftDisplay": time_disp,
-                    "LocalClock": local_clock,
                     "Held_USD": held_usd,
                     "Event_Open_USD": ev_open_usd,
                     "Link": f"https://polymarket.com/event/{event['slug']}/{m['slug']}",
@@ -753,28 +667,29 @@ class MarketScanner:
 
 
 # ==========================================
-# HTML RENDER HELPER (1 IFRAME / EVENT GROUP)
+# HTML RENDER HELPER (KHÔNG IFRAME — RENDER TRỰC TIẾP)
 # ==========================================
-def render_event_rows_html(event_markets: pd.DataFrame, row_bg: str) -> tuple[str, int]:
-    rows_html_parts: list[str] = []
-    for idx, (_, row) in enumerate(event_markets.iterrows()):
-        safe_id = re.sub(r"[^a-zA-Z0-9]", "", f"{row['City']}_{row['Market']}_{row['TargetType']}_{idx}")
+def build_event_rows_html(event_markets: pd.DataFrame, row_class: str) -> str:
+    rows_parts: list[str] = []
+    for _, row in event_markets.iterrows():
         mkt_label = html.escape(str(row["Market"]))
         link_escaped = html.escape(str(row["Link"]), quote=True)
 
         target_tag = (
-            "<span class='tag-buy'>⚡ BUY NOW</span>"
+            "<span class='pw-tag pw-tag-buy'>⚡ BUY NOW</span>"
             if row.get("TargetType") == "MARKET_BUY"
-            else "<span class='tag-limit'>🎯 LIMIT</span>"
+            else "<span class='pw-tag pw-tag-limit'>🎯 LIMIT</span>"
         )
+
+        gap_tag = ""
+        if pd.notna(row.get("GapDist")):
+            g = int(row["GapDist"])
+            gap_cls = "pw-tag-gap-high" if g >= 5 else ("pw-tag-gap-mid" if g == 4 else "pw-tag-gap-low")
+            gap_tag = f"<span class='pw-tag {gap_cls}'>📏 GAP {g}</span>"
+
         held_tag = (
-            f"<span class='tag-held'>🟢 HELD ${row['Held_USD']:,.0f}</span>"
+            f"<span class='pw-tag pw-tag-held'>🟢 HELD ${row['Held_USD']:,.0f}</span>"
             if sf(row.get("Held_USD")) > 0.01
-            else ""
-        )
-        dust_note = (
-            f"<span class='tag-warn' title='Cần tối thiểu ~${row['MinUSD_5c']:.0f} để lãi >= $0.05 (tránh kèo $5 lãi $0.00)'>⚠ Min ~${row['MinUSD_5c']:.0f}</span>"
-            if row["MatchedPrice"] >= 99.75
             else ""
         )
 
@@ -782,110 +697,26 @@ def render_event_rows_html(event_markets: pd.DataFrame, row_bg: str) -> tuple[st
         if row["TargetType"] == "MARKET_BUY" and row["Cum_Ask_Band_USD"] > row["NO_Ask_USD"] + 1.0:
             ask_depth_str += f" (dải ${row['Cum_Ask_Band_USD']:,.0f})"
 
-        gap_str = f"Gap {int(row['GapDist'])}" if pd.notna(row.get("GapDist")) else "Gap —"
-        metrics_line = (
-            f"Net <b>+{row['NetROI_Pct']:.2f}%</b> • "
-            f"<b style='color:#60a5fa'>{row['DailyYield_Pct']:.2f}%/ngày</b> • "
-            f"<span style='color:#f59e0b'>1L={row['LossWinRatio']:,.0f}W</span> • {gap_str}"
+        rows_parts.append(
+            f"<div class='pw-row {row_class}'>"
+            f"  <div class='pw-col-mkt'><span class='pw-mkt-name'>{mkt_label}</span>{target_tag}{gap_tag}{held_tag}</div>"
+            f"  <div class='pw-col-book'>"
+            f"    <div class='pw-book-cell'>"
+            f"      <div class='pw-pill-bid'>No Bid {row['NO_Bid_Display']}</div>"
+            f"      <div class='pw-depth'>${row['NO_Bid_USD']:,.0f}</div>"
+            f"    </div>"
+            f"    <div class='pw-spread'>{row['Spread_Display']}</div>"
+            f"    <div class='pw-book-cell'>"
+            f"      <div class='pw-pill-ask'>No Ask {row['NO_Ask_Display']}</div>"
+            f"      <div class='pw-depth'>{ask_depth_str}</div>"
+            f"    </div>"
+            f"  </div>"
+            f"  <div class='pw-col-act'>"
+            f"    <a class='pw-open-btn' href='{link_escaped}' target='_blank' rel='noopener noreferrer'>Mở ↗</a>"
+            f"  </div>"
+            f"</div>"
         )
-
-        rows_html_parts.append(f"""
-        <div class="market-row" style="{row_bg}">
-            <div class="col-mkt">
-                <div class="mkt-title">{mkt_label} {target_tag} {held_tag} {dust_note}</div>
-                <div class="mkt-sub">{metrics_line}</div>
-            </div>
-            <div class="col-book">
-                <div class="book-cell">
-                    <div class="price-btn-bid">No Bid {row['NO_Bid_Display']}</div>
-                    <div class="depth-text">${row['NO_Bid_USD']:,.0f}</div>
-                </div>
-                <div class="spread-box">{row['Spread_Display']}</div>
-                <div class="book-cell">
-                    <div class="price-btn-ask">No Ask {row['NO_Ask_Display']}</div>
-                    <div class="depth-text">{ask_depth_str}</div>
-                </div>
-            </div>
-            <div class="col-act">
-                <button id="btn_{safe_id}" class="copy-link" onclick="copyUrl('{safe_id}', '{link_escaped}')">Copy Link</button>
-                <a class="open-link" href="{link_escaped}" target="_blank" rel="noopener noreferrer">Mở ↗</a>
-            </div>
-        </div>
-        """)
-
-    doc = f"""
-    <!DOCTYPE html>
-    <html><head><style>
-        body {{
-            background-color: transparent; margin: 0; padding: 0; color: #e6edf3;
-            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
-        }}
-        .market-row {{
-            display: flex; align-items: center; justify-content: space-between;
-            padding: 8px 10px; font-size: 0.88rem; box-sizing: border-box;
-            min-height: 70px; margin-bottom: 4px; border-radius: 6px;
-        }}
-        .col-mkt {{ flex: 2.3; padding-right: 10px; }}
-        .mkt-title {{ font-weight: 600; color: #e6edf3; line-height: 1.3; }}
-        .mkt-sub {{ font-size: 0.74rem; color: #b8a3ae; margin-top: 3px; }}
-        .col-book {{ flex: 2.1; display: flex; gap: 10px; justify-content: center; align-items: center; }}
-        .book-cell {{ text-align: center; }}
-        .col-act {{ flex: 1.05; text-align: right; display: flex; gap: 6px; justify-content: flex-end; align-items: center; }}
-        .price-btn-bid {{ background-color: #0d4429; color: #3fb950; padding: 4px 10px; border-radius: 4px; font-weight: 700; min-width: 96px; text-align: center; }}
-        .price-btn-ask {{ background-color: #490e15; color: #f85149; padding: 4px 10px; border-radius: 4px; font-weight: 700; min-width: 96px; text-align: center; }}
-        .spread-box {{ background-color: #26161f; color: #f472b6; padding: 4px 8px; border-radius: 4px; font-size: 0.78rem; border: 1px solid #4a2335; text-align: center; min-width: 82px; }}
-        .depth-text {{ color: #9d8590; font-size: 0.71rem; margin-top: 2px; }}
-        .tag-buy {{ background:#0d4429; color:#3fb950; padding:1px 6px; border-radius:4px; font-size:0.72rem; font-weight:700; margin-left:4px; border:1px solid #3fb950; }}
-        .tag-limit {{ background:#3a2d0c; color:#e3b341; padding:1px 6px; border-radius:4px; font-size:0.72rem; font-weight:700; margin-left:4px; border:1px solid #e3b341; }}
-        .tag-held {{ background:#113a26; color:#4ade80; padding:1px 6px; border-radius:4px; font-size:0.72rem; font-weight:700; margin-left:4px; border:1px solid #22c55e; }}
-        .tag-warn {{ background:#3b1f0b; color:#fb923c; padding:1px 6px; border-radius:4px; font-size:0.70rem; font-weight:700; margin-left:4px; border:1px solid #f97316; }}
-        .copy-link {{
-            background-color: #ec4899; color: white; padding: 6px 11px; border-radius: 6px;
-            font-size: 0.82rem; border: none; cursor: pointer; font-weight: 700;
-            box-shadow: 0 2px 8px rgba(236,72,153,0.3);
-        }}
-        .copy-link:hover {{ background-color: #f43f5e; }}
-        .open-link {{
-            background-color: #2a1822; color: #fbcfe8; padding: 6px 9px; border-radius: 6px;
-            font-size: 0.80rem; text-decoration: none; font-weight: 600; border: 1px solid #4a2335;
-        }}
-        .open-link:hover {{ background-color: #3d1f2f; }}
-    </style></head>
-    <body>
-    {"".join(rows_html_parts)}
-    <script>
-    function copyUrl(id, url) {{
-        var btn = document.getElementById("btn_" + id);
-        function markCopied() {{
-            btn.innerText = "Copied!";
-            btn.style.backgroundColor = "#ffb7c5";
-            btn.style.color = "#4a1525";
-            setTimeout(function() {{
-                btn.innerText = "Copy Link";
-                btn.style.backgroundColor = "#ec4899";
-                btn.style.color = "white";
-            }}, 1800);
-        }}
-        if (navigator.clipboard && navigator.clipboard.writeText) {{
-            navigator.clipboard.writeText(url).then(markCopied).catch(function() {{
-                fallbackCopy(url, markCopied);
-            }});
-        }} else {{
-            fallbackCopy(url, markCopied);
-        }}
-    }}
-    function fallbackCopy(text, cb) {{
-        var ta = document.createElement("textarea");
-        ta.value = text; ta.style.position = "fixed"; ta.style.left = "-9999px";
-        document.body.appendChild(ta); ta.select();
-        try {{ if (document.execCommand("copy")) cb(); }} catch (e) {{}}
-        document.body.removeChild(ta);
-    }}
-    </script>
-    </body></html>
-    """
-    height = len(event_markets) * 76 + 8
-    return doc, height
+    return "".join(rows_parts)
 
 
 # ==========================================
@@ -894,25 +725,58 @@ def render_event_rows_html(event_markets: pd.DataFrame, row_bg: str) -> tuple[st
 st.set_page_config(page_title=f"PolyWeather Limit Hunter v{VERSION}", page_icon="🎯", layout="wide")
 st.markdown("<div id='top'></div>", unsafe_allow_html=True)
 
-if "config_loaded" not in st.session_state:
-    st.session_state.current_config = ConfigManager.load_saved_config()
-    st.session_state.selected_cities = list(st.session_state.current_config.get("selected_cities", DEFAULT_FAVORITE_CITIES))
-    st.session_state.excluded_cities = list(st.session_state.current_config.get("excluded_cities", DEFAULT_CONFIG["excluded_cities"]))
-    st.session_state.ordered_markets = list(st.session_state.current_config.get("ordered_markets", []))
-    st.session_state.checked_markets = list(st.session_state.current_config.get("checked_markets", []))
+if "init_done" not in st.session_state:
+    ord_flags, chk_flags = StateManager.load_flags()
+    st.session_state.selected_cities = list(DEFAULT_CONFIG["selected_cities"])
+    st.session_state.excluded_cities = list(DEFAULT_CONFIG["excluded_cities"])
+    st.session_state.ordered_markets = ord_flags
+    st.session_state.checked_markets = chk_flags
     st.session_state.scan_results = None
-    st.session_state.config_loaded = True
-
-config = st.session_state.current_config
+    st.session_state.init_done = True
 
 st.markdown("""
 <style>
     .main, .stApp { background-color: #120b0e; }
     header { background-color: #1c1116 !important; border-bottom: 1px solid #4a2335; }
-    .filter-box { background-color: #1c1116; padding: 18px; border-radius: 12px; border: 1px solid #4a2335; margin-bottom: 18px; box-shadow: 0 4px 15px rgba(236,72,153,0.1); }
-    .type-panel { background-color: #170d12; border: 1px solid #3d1b2b; border-radius: 10px; padding: 14px; margin-top: 5px; }
-    .result-card { background-color: #1c1116; border: 1px solid #4a2335; border-radius: 12px; padding: 14px; margin-bottom: 14px; }
-    .city-header { color: #fbcfe8; font-size: 1.15rem; font-weight: bold; margin-bottom: 8px; display: flex; justify-content: space-between; align-items: center; }
+    div[data-testid="stVerticalBlockBorderWrapper"] {
+        background-color: #1c1116;
+        border: 1px solid #4a2335 !important;
+        border-radius: 12px !important;
+    }
+    .pw-city-title {
+        color: #fbcfe8; font-size: 1.15rem; font-weight: 700;
+        margin-bottom: 4px; text-shadow: 0 0 8px rgba(244,114,182,0.35);
+    }
+    .pw-row {
+        display: flex; align-items: center; justify-content: space-between;
+        padding: 9px 12px; margin-bottom: 6px; border-radius: 8px;
+        font-size: 0.9rem; gap: 10px;
+    }
+    .pw-row-default { background-color: #170d12; border: 1px solid #3d1b2b; }
+    .pw-row-ordered { background-color: #0d2a1a; border: 1px solid #3fb950; }
+    .pw-row-checked { background-color: #211b0a; border: 1px solid #e3b341; }
+    .pw-col-mkt { flex: 2.3; display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+    .pw-mkt-name { color: #e6edf3; font-weight: 600; margin-right: 2px; }
+    .pw-col-book { flex: 2.2; display: flex; gap: 12px; justify-content: center; align-items: center; }
+    .pw-book-cell { text-align: center; }
+    .pw-col-act { flex: 0.65; text-align: right; }
+    .pw-pill-bid { background: #0d4429; color: #3fb950; padding: 4px 10px; border-radius: 5px; font-weight: 700; min-width: 98px; text-align: center; }
+    .pw-pill-ask { background: #490e15; color: #f85149; padding: 4px 10px; border-radius: 5px; font-weight: 700; min-width: 98px; text-align: center; }
+    .pw-spread { background: #26161f; color: #f472b6; padding: 4px 9px; border-radius: 5px; font-size: 0.78rem; border: 1px solid #4a2335; min-width: 82px; text-align: center; }
+    .pw-depth { color: #9d8590; font-size: 0.72rem; margin-top: 2px; }
+    .pw-tag { padding: 2px 8px; border-radius: 4px; font-size: 0.74rem; font-weight: 700; display: inline-block; }
+    .pw-tag-buy { background: #0d4429; color: #3fb950; border: 1px solid #3fb950; }
+    .pw-tag-limit { background: #3a2d0c; color: #e3b341; border: 1px solid #e3b341; }
+    .pw-tag-gap-high { background: #0c3547; color: #38bdf8; border: 1px solid #38bdf8; }
+    .pw-tag-gap-mid { background: #261c47; color: #a78bfa; border: 1px solid #a78bfa; }
+    .pw-tag-gap-low { background: #3a2d0c; color: #fbbf24; border: 1px solid #fbbf24; }
+    .pw-tag-held { background: #113a26; color: #4ade80; border: 1px solid #22c55e; }
+    .pw-open-btn {
+        background-color: #ec4899; color: white !important; padding: 6px 14px;
+        border-radius: 6px; text-decoration: none !important; font-size: 0.84rem;
+        font-weight: 700; display: inline-block; box-shadow: 0 2px 8px rgba(236,72,153,0.3);
+    }
+    .pw-open-btn:hover { background-color: #f43f5e; }
     a[href="#top"] {
         position: fixed; bottom: 65px; right: 20px; background-color: #ec4899; color: white !important;
         padding: 9px 16px; border-radius: 50px; text-decoration: none; font-weight: bold; z-index: 1000;
@@ -922,8 +786,7 @@ st.markdown("""
 </style>
 """, unsafe_allow_html=True)
 
-with st.container():
-    st.markdown('<div class="filter-box">', unsafe_allow_html=True)
+with st.container(border=True):
     all_city_names = sorted([c["name"] for c in CITIES_DATA])
     st.session_state.selected_cities = [c for c in st.session_state.selected_cities if c not in st.session_state.excluded_cities]
 
@@ -935,49 +798,15 @@ with st.container():
     )
     st.session_state.excluded_cities = excluded_cities
 
-    p1, p2, p3, p4, p5, p6 = st.columns([1.1, 1.1, 1.0, 0.9, 1.3, 1.2])
+    p1, p2 = st.columns(2)
     with p1:
-        if st.button("Morning Cities", use_container_width=True):
+        if st.button("☀️ Morning Cities", use_container_width=True):
             st.session_state.selected_cities = [c for c in DEFAULT_FAVORITE_CITIES if c not in st.session_state.excluded_cities]
-            st.session_state.current_config["selected_cities"] = st.session_state.selected_cities
-            ConfigManager.save_config_to_file(st.session_state.current_config)
             st.rerun()
     with p2:
-        if st.button("Evening Cities", use_container_width=True):
+        if st.button("🌙 Evening Cities", use_container_width=True):
             morning_set = set(DEFAULT_FAVORITE_CITIES)
             st.session_state.selected_cities = [c["name"] for c in CITIES_DATA if c["name"] not in morning_set and c["name"] not in st.session_state.excluded_cities]
-            st.session_state.current_config["selected_cities"] = st.session_state.selected_cities
-            ConfigManager.save_config_to_file(st.session_state.current_config)
-            st.rerun()
-    with p3:
-        if st.button("All Active", use_container_width=True):
-            st.session_state.selected_cities = [c for c in all_city_names if c not in st.session_state.excluded_cities]
-            st.session_state.current_config["selected_cities"] = st.session_state.selected_cities
-            ConfigManager.save_config_to_file(st.session_state.current_config)
-            st.rerun()
-    with p4:
-        if st.button("Clear All", use_container_width=True):
-            st.session_state.selected_cities = []
-            st.session_state.current_config["selected_cities"] = []
-            ConfigManager.save_config_to_file(st.session_state.current_config)
-            st.rerun()
-    with p5:
-        st.button("🧹 Reset Memory", use_container_width=True, on_click=ConfigManager.clear_all_flags, help="Xóa cờ Checked và Ordered")
-    with p6:
-        if st.button("🔄 Reset Defaults", use_container_width=True, help="Khôi phục toàn bộ cài đặt gốc"):
-            st.session_state.current_config = json.loads(json.dumps(DEFAULT_CONFIG))
-            st.session_state.selected_cities = list(DEFAULT_CONFIG["selected_cities"])
-            st.session_state.excluded_cities = list(DEFAULT_CONFIG["excluded_cities"])
-            st.session_state.ordered_markets = []
-            st.session_state.checked_markets = []
-            for k in [
-                "chk_scan_highest", "chk_h_no", "num_h_min_no", "num_h_max_no", "chk_h_gap", "num_h_top_k", "num_h_gap",
-                "chk_scan_lowest", "chk_l_no", "num_l_min_no", "num_l_max_no", "chk_l_gap", "num_l_top_k", "num_l_gap",
-                "inp_wallet", "num_ev_cap", "num_min_depth", "num_max_spread", "chk_hide_exp", "sel_sort_mode",
-            ]:
-                st.session_state.pop(k, None)
-            ConfigManager.save_config_to_file(st.session_state.current_config)
-            st.toast("Đã khôi phục cài đặt mặc định!", icon="🔄")
             st.rerun()
 
     city_names = [c for c in all_city_names if c not in st.session_state.excluded_cities]
@@ -988,142 +817,72 @@ with st.container():
     )
     st.session_state.selected_cities = selected_cities
 
-    d_col, s_col = st.columns([2.2, 1.3])
-    with d_col:
-        date_options = ["Yesterday", "Today", "Tomorrow", "Day After Tomorrow"]
-        saved_dates = [d for d in config.get("selected_dates", ["Yesterday", "Today"]) if d in date_options]
-        selected_dates = st.multiselect("SELECT DATES (THEO NGÀY VN UTC+7)", date_options, default=saved_dates)
-    with s_col:
-        sort_options = ["Gần Resolve nhất", "Daily Yield (%/ngày) cao nhất", "Net ROI (%) cao nhất"]
-        cur_sort = config.get("sort_mode", "Gần Resolve nhất")
-        sort_mode = st.selectbox("SẮP XẾP KÈO", sort_options, index=sort_options.index(cur_sort) if cur_sort in sort_options else 0, key="sel_sort_mode")
-
-    # Preset dải giá nhanh (không ép cứng)
-    pr_lbl, pr1, pr2, pr3 = st.columns([1.4, 1.2, 1.2, 1.2])
-    pr_lbl.markdown("<p style='color:#9d8590; font-size:0.8rem; margin-top:8px'><b>Preset dải giá NO:</b></p>", unsafe_allow_html=True)
-    if pr1.button("Full 80–99.9¢", use_container_width=True):
-        st.session_state.num_h_min_no = st.session_state.num_l_min_no = 80.0
-        st.session_state.num_h_max_no = st.session_state.num_l_max_no = 99.9
-        st.rerun()
-    if pr2.button("Sweet Spot 98–99.5¢", use_container_width=True, help="Dải đạt ~0.52%/ngày trên lịch sử ví (chỉ tham chiếu)"):
-        st.session_state.num_h_min_no = st.session_state.num_l_min_no = 98.0
-        st.session_state.num_h_max_no = st.session_state.num_l_max_no = 99.5
-        st.rerun()
-    if pr3.button("Ultra-Tail 99.5–99.9¢", use_container_width=True, help="Dải đuôi cực sát (chú ý hiệu suất vốn & min size)"):
-        st.session_state.num_h_min_no = st.session_state.num_l_min_no = 99.5
-        st.session_state.num_h_max_no = st.session_state.num_l_max_no = 99.9
-        st.rerun()
-
-    st.markdown("<hr style='border: 1px solid #3d1b2b; margin: 12px 0;'>", unsafe_allow_html=True)
+    date_options = ["Yesterday", "Today", "Tomorrow", "Day After Tomorrow"]
+    selected_dates = st.multiselect(
+        "SELECT DATES (THEO NGÀY VN UTC+7)",
+        date_options,
+        default=list(DEFAULT_CONFIG["selected_dates"]),
+    )
 
     col_high, col_low = st.columns(2)
     with col_high:
-        st.markdown('<div class="type-panel">', unsafe_allow_html=True)
-        scan_highest = st.checkbox("🔥 SCAN HIGHEST MARKETS", value=config.get("scan_highest", True), key="chk_scan_highest")
-        st.markdown("<p style='font-weight: 600; color: #f85149; font-size: 0.85rem; margin: 5px 0 2px;'>HIGHEST NO PRICE (MIN - MAX ¢)</p>", unsafe_allow_html=True)
-        h_no1, h_no2, h_no3 = st.columns([0.6, 1.2, 1.2])
-        with h_no1:
-            h_filter_no = st.checkbox("Lọc giá", value=config.get("h_filter_no", True), label_visibility="collapsed", key="chk_h_no", disabled=not scan_highest)
-        with h_no2:
-            h_min_p_no = st.number_input("MIN", min_value=0.0, max_value=100.0, value=float(config.get("h_min_p_no", 80.0)), step=0.1, format="%.1f", label_visibility="collapsed", key="num_h_min_no", disabled=not scan_highest)
-        with h_no3:
-            h_max_p_no = st.number_input("MAX", min_value=0.0, max_value=100.0, value=float(config.get("h_max_p_no", 99.9)), step=0.1, format="%.1f", label_visibility="collapsed", key="num_h_max_no", disabled=not scan_highest)
-        st.markdown(f"<p style='color:#9d8590; font-size:0.7rem; margin-top:-8px'>(Ask trong [{h_min_p_no:.1f}¢, {h_max_p_no:.1f}¢]: Mua ngay | Bid trong [{h_min_p_no:.1f}¢, {h_max_p_no:.1f}¢): Kê Limit)</p>", unsafe_allow_html=True)
+        with st.container(border=True):
+            scan_highest = st.checkbox("🔥 SCAN HIGHEST MARKETS", value=DEFAULT_CONFIG["scan_highest"], key="chk_scan_highest")
+            st.markdown("<p style='font-weight: 600; color: #f85149; font-size: 0.84rem; margin: 4px 0 2px;'>HIGHEST NO PRICE (MIN - MAX ¢)</p>", unsafe_allow_html=True)
+            h_no1, h_no2, h_no3 = st.columns([0.45, 1.25, 1.25])
+            with h_no1:
+                h_filter_no = st.checkbox("Lọc giá H", value=DEFAULT_CONFIG["h_filter_no"], label_visibility="collapsed", key="chk_h_no", disabled=not scan_highest)
+            with h_no2:
+                h_min_p_no = st.number_input("MIN H", min_value=0.0, max_value=100.0, value=float(DEFAULT_CONFIG["h_min_p_no"]), step=0.1, format="%.1f", label_visibility="collapsed", key="num_h_min_no", disabled=not scan_highest)
+            with h_no3:
+                h_max_p_no = st.number_input("MAX H", min_value=0.0, max_value=100.0, value=float(DEFAULT_CONFIG["h_max_p_no"]), step=0.1, format="%.1f", label_visibility="collapsed", key="num_h_max_no", disabled=not scan_highest)
 
-        st.markdown("<p style='font-weight: 600; color: #e3b341; font-size: 0.85rem; margin: 10px 0 2px;'>HIGHEST GAP FILTER</p>", unsafe_allow_html=True)
-        h_g1, h_g2, h_g3 = st.columns([0.6, 1.2, 1.2])
-        with h_g1:
-            h_gap_filter_enabled = st.checkbox("Gap H", value=config.get("h_gap_filter_enabled", True), label_visibility="collapsed", key="chk_h_gap", disabled=not scan_highest)
-        with h_g2:
-            h_gap_top_k = st.number_input("Top K H", min_value=1, max_value=5, value=int(config.get("h_gap_top_k", 2)), step=1, label_visibility="collapsed", key="num_h_top_k", disabled=not scan_highest)
-        with h_g3:
-            h_gap_value = st.number_input("Gap Val H", min_value=1, max_value=10, value=int(config.get("h_gap_value", 4)), step=1, label_visibility="collapsed", key="num_h_gap", disabled=not scan_highest)
-        st.markdown(f"<p style='color:#9d8590; font-size:0.7rem; margin-top:-8px'>(Né ±{h_gap_value} ô từ Top {h_gap_top_k} đỉnh xác suất hợp nhất)</p>", unsafe_allow_html=True)
-        st.markdown('</div>', unsafe_allow_html=True)
+            st.markdown("<p style='font-weight: 600; color: #e3b341; font-size: 0.84rem; margin: 8px 0 2px;'>HIGHEST GAP FILTER (TOP K / GAP)</p>", unsafe_allow_html=True)
+            h_g1, h_g2, h_g3 = st.columns([0.45, 1.25, 1.25])
+            with h_g1:
+                h_gap_filter_enabled = st.checkbox("Gap H", value=DEFAULT_CONFIG["h_gap_filter_enabled"], label_visibility="collapsed", key="chk_h_gap", disabled=not scan_highest)
+            with h_g2:
+                h_gap_top_k = st.number_input("Top K H", min_value=1, max_value=5, value=int(DEFAULT_CONFIG["h_gap_top_k"]), step=1, label_visibility="collapsed", key="num_h_top_k", disabled=not scan_highest)
+            with h_g3:
+                h_gap_value = st.number_input("Gap Val H", min_value=1, max_value=10, value=int(DEFAULT_CONFIG["h_gap_value"]), step=1, label_visibility="collapsed", key="num_h_gap", disabled=not scan_highest)
+            st.markdown(f"<p style='color:#9d8590; font-size:0.72rem; margin-top:-6px; margin-bottom:0;'>Né ±{int(h_gap_value)} ô từ Top {int(h_gap_top_k)} đỉnh xác suất</p>", unsafe_allow_html=True)
 
     with col_low:
-        st.markdown('<div class="type-panel">', unsafe_allow_html=True)
-        scan_lowest = st.checkbox("❄️ SCAN LOWEST MARKETS", value=config.get("scan_lowest", True), key="chk_scan_lowest")
-        st.markdown("<p style='font-weight: 600; color: #f85149; font-size: 0.85rem; margin: 5px 0 2px;'>LOWEST NO PRICE (MIN - MAX ¢)</p>", unsafe_allow_html=True)
-        l_no1, l_no2, l_no3 = st.columns([0.6, 1.2, 1.2])
-        with l_no1:
-            l_filter_no = st.checkbox("Lọc giá L", value=config.get("l_filter_no", True), label_visibility="collapsed", key="chk_l_no", disabled=not scan_lowest)
-        with l_no2:
-            l_min_p_no = st.number_input("MIN L", min_value=0.0, max_value=100.0, value=float(config.get("l_min_p_no", 80.0)), step=0.1, format="%.1f", label_visibility="collapsed", key="num_l_min_no", disabled=not scan_lowest)
-        with l_no3:
-            l_max_p_no = st.number_input("MAX L", min_value=0.0, max_value=100.0, value=float(config.get("l_max_p_no", 99.9)), step=0.1, format="%.1f", label_visibility="collapsed", key="num_l_max_no", disabled=not scan_lowest)
-        st.markdown(f"<p style='color:#9d8590; font-size:0.7rem; margin-top:-8px'>(Ask trong [{l_min_p_no:.1f}¢, {l_max_p_no:.1f}¢]: Mua ngay | Bid trong [{l_min_p_no:.1f}¢, {l_max_p_no:.1f}¢): Kê Limit)</p>", unsafe_allow_html=True)
+        with st.container(border=True):
+            scan_lowest = st.checkbox("❄️ SCAN LOWEST MARKETS", value=DEFAULT_CONFIG["scan_lowest"], key="chk_scan_lowest")
+            st.markdown("<p style='font-weight: 600; color: #f85149; font-size: 0.84rem; margin: 4px 0 2px;'>LOWEST NO PRICE (MIN - MAX ¢)</p>", unsafe_allow_html=True)
+            l_no1, l_no2, l_no3 = st.columns([0.45, 1.25, 1.25])
+            with l_no1:
+                l_filter_no = st.checkbox("Lọc giá L", value=DEFAULT_CONFIG["l_filter_no"], label_visibility="collapsed", key="chk_l_no", disabled=not scan_lowest)
+            with l_no2:
+                l_min_p_no = st.number_input("MIN L", min_value=0.0, max_value=100.0, value=float(DEFAULT_CONFIG["l_min_p_no"]), step=0.1, format="%.1f", label_visibility="collapsed", key="num_l_min_no", disabled=not scan_lowest)
+            with l_no3:
+                l_max_p_no = st.number_input("MAX L", min_value=0.0, max_value=100.0, value=float(DEFAULT_CONFIG["l_max_p_no"]), step=0.1, format="%.1f", label_visibility="collapsed", key="num_l_max_no", disabled=not scan_lowest)
 
-        st.markdown("<p style='font-weight: 600; color: #e3b341; font-size: 0.85rem; margin: 10px 0 2px;'>LOWEST GAP FILTER</p>", unsafe_allow_html=True)
-        l_g1, l_g2, l_g3 = st.columns([0.6, 1.2, 1.2])
-        with l_g1:
-            l_gap_filter_enabled = st.checkbox("Gap L", value=config.get("l_gap_filter_enabled", True), label_visibility="collapsed", key="chk_l_gap", disabled=not scan_lowest)
-        with l_g2:
-            l_gap_top_k = st.number_input("Top K L", min_value=1, max_value=5, value=int(config.get("l_gap_top_k", 1)), step=1, label_visibility="collapsed", key="num_l_top_k", disabled=not scan_lowest)
-        with l_g3:
-            l_gap_value = st.number_input("Gap Val L", min_value=1, max_value=10, value=int(config.get("l_gap_value", 3)), step=1, label_visibility="collapsed", key="num_l_gap", disabled=not scan_lowest)
-        st.markdown(f"<p style='color:#9d8590; font-size:0.7rem; margin-top:-8px'>(Né ±{l_gap_value} ô từ Top {l_gap_top_k} đỉnh xác suất hợp nhất)</p>", unsafe_allow_html=True)
-        st.markdown('</div>', unsafe_allow_html=True)
+            st.markdown("<p style='font-weight: 600; color: #e3b341; font-size: 0.84rem; margin: 8px 0 2px;'>LOWEST GAP FILTER (TOP K / GAP)</p>", unsafe_allow_html=True)
+            l_g1, l_g2, l_g3 = st.columns([0.45, 1.25, 1.25])
+            with l_g1:
+                l_gap_filter_enabled = st.checkbox("Gap L", value=DEFAULT_CONFIG["l_gap_filter_enabled"], label_visibility="collapsed", key="chk_l_gap", disabled=not scan_lowest)
+            with l_g2:
+                l_gap_top_k = st.number_input("Top K L", min_value=1, max_value=5, value=int(DEFAULT_CONFIG["l_gap_top_k"]), step=1, label_visibility="collapsed", key="num_l_top_k", disabled=not scan_lowest)
+            with l_g3:
+                l_gap_value = st.number_input("Gap Val L", min_value=1, max_value=10, value=int(DEFAULT_CONFIG["l_gap_value"]), step=1, label_visibility="collapsed", key="num_l_gap", disabled=not scan_lowest)
+            st.markdown(f"<p style='color:#9d8590; font-size:0.72rem; margin-top:-6px; margin-bottom:0;'>Né ±{int(l_gap_value)} ô từ Top {int(l_gap_top_k)} đỉnh xác suất</p>", unsafe_allow_html=True)
 
-    with st.expander("🛡️ Quản trị rủi ro, Thanh khoản USD & Đồng bộ ví OPEN (Data API v2)", expanded=False):
-        r1, r2, r3, r4, r5 = st.columns([2.2, 1.0, 1.0, 1.0, 1.0])
+    with st.expander("🛡️ Đồng bộ ví OPEN & Thanh khoản USD", expanded=False):
+        r1, r2, r3 = st.columns([2.6, 1.2, 1.2])
         with r1:
-            wallet_address = st.text_input("Địa chỉ ví Polymarket (0x... - tùy chọn)", value=config.get("wallet_address", ""), placeholder="0x... để tự gắn nhãn HELD & tính trần sự kiện", key="inp_wallet")
+            wallet_address = st.text_input("Địa chỉ ví Polymarket (0x...)", value=DEFAULT_CONFIG["wallet_address"], key="inp_wallet")
         with r2:
-            max_event_cap_usd = st.number_input("Cảnh báo vốn/Sự kiện ($)", min_value=10.0, max_value=5000.0, value=float(config.get("max_event_cap_usd", 150.0)), step=10.0, key="num_ev_cap")
+            max_event_cap_usd = st.number_input("Cảnh báo vốn/Sự kiện ($)", min_value=10.0, max_value=5000.0, value=float(DEFAULT_CONFIG["max_event_cap_usd"]), step=10.0, key="num_ev_cap")
         with r3:
-            min_depth_usd = st.number_input("Min Depth ($)", min_value=0.0, max_value=5000.0, value=float(config.get("min_depth_usd", 10.0)), step=5.0, key="num_min_depth")
-        with r4:
-            max_spread_cents = st.number_input("Max Spread (¢)", min_value=0.1, max_value=100.0, value=float(config.get("max_spread_cents", 20.0)), step=0.5, key="num_max_spread")
-        with r5:
-            st.markdown("<div style='height:26px'></div>", unsafe_allow_html=True)
-            hide_expired = st.checkbox("Ẩn đã hết hạn", value=bool(config.get("hide_expired", False)), key="chk_hide_exp")
+            min_depth_usd = st.number_input("Min Depth ($)", min_value=0.0, max_value=5000.0, value=float(DEFAULT_CONFIG["min_depth_usd"]), step=5.0, key="num_min_depth")
 
-    st.markdown("---")
-    col_msg, col_toggle, col_save, col_btn = st.columns([2.0, 1.2, 1.0, 1.1])
-    with col_msg:
-        st.markdown("<p style='color:#9d8590; font-size:0.86rem; margin-top:8px'>🚀 <b>Hunter v2.0:</b> Net ROI đã trừ phí Weather Taker 1% cho <b>BUY NOW</b> • Depth tính bằng <b>USD thực</b> • Tự động DST.</p>", unsafe_allow_html=True)
+    col_toggle, col_btn = st.columns([2.2, 1.3], vertical_alignment="center")
     with col_toggle:
-        st.markdown("<div style='margin-top: 5px;'></div>", unsafe_allow_html=True)
-        only_buy_now = st.toggle("⚡ Chỉ kèo vào luôn", value=False)
-
-    def build_current_cfg() -> dict[str, Any]:
-        return {
-            "scan_highest": scan_highest,
-            "h_filter_no": h_filter_no,
-            "h_min_p_no": h_min_p_no,
-            "h_max_p_no": h_max_p_no,
-            "h_gap_filter_enabled": h_gap_filter_enabled,
-            "h_gap_top_k": int(h_gap_top_k),
-            "h_gap_value": int(h_gap_value),
-            "scan_lowest": scan_lowest,
-            "l_filter_no": l_filter_no,
-            "l_min_p_no": l_min_p_no,
-            "l_max_p_no": l_max_p_no,
-            "l_gap_filter_enabled": l_gap_filter_enabled,
-            "l_gap_top_k": int(l_gap_top_k),
-            "l_gap_value": int(l_gap_value),
-            "wallet_address": wallet_address.strip(),
-            "max_event_cap_usd": float(max_event_cap_usd),
-            "min_depth_usd": float(min_depth_usd),
-            "max_spread_cents": float(max_spread_cents),
-            "hide_expired": bool(hide_expired),
-            "sort_mode": sort_mode,
-            "selected_dates": selected_dates,
-            "selected_cities": selected_cities,
-            "excluded_cities": excluded_cities,
-            "ordered_markets": list(st.session_state.ordered_markets),
-            "checked_markets": list(st.session_state.checked_markets),
-        }
-
-    with col_save:
-        if st.button("💾 Lưu Cài Đặt", use_container_width=True):
-            st.session_state.current_config = build_current_cfg()
-            ConfigManager.save_config_to_file(st.session_state.current_config)
-            st.toast("✅ Đã lưu thông số thành công!", icon="💾")
+        only_buy_now = st.toggle("⚡ Chỉ kèo vào luôn (tắt nếu muốn xem thêm kèo Kê Limit)", value=DEFAULT_CONFIG["only_buy_now"])
     with col_btn:
-        search_clicked = st.button("Search Markets", type="primary", use_container_width=True)
-    st.markdown('</div>', unsafe_allow_html=True)
+        search_clicked = st.button("🔍 Search Markets", type="primary", use_container_width=True)
 
 if search_clicked:
     if not scan_highest and not scan_lowest:
@@ -1131,9 +890,6 @@ if search_clicked:
     elif not selected_dates:
         st.warning("Vui lòng chọn ít nhất một ngày để quét.")
     else:
-        st.session_state.current_config = build_current_cfg()
-        ConfigManager.save_config_to_file(st.session_state.current_config)
-
         highest_cfg = {
             "enabled": scan_highest,
             "filter_no": h_filter_no,
@@ -1155,11 +911,9 @@ if search_clicked:
         global_cfg = {
             "wallet_address": wallet_address.strip(),
             "min_depth_usd": float(min_depth_usd),
-            "max_spread_cents": float(max_spread_cents),
-            "hide_expired": bool(hide_expired),
         }
 
-        with st.spinner("Đang quét sổ lệnh Polymarket & tính hiệu suất vốn..."):
+        with st.spinner("Đang quét sổ lệnh Polymarket & đồng bộ ví OPEN..."):
             matches, status_log, wallet_err = asyncio.run(MarketScanner.run_scan(
                 highest_cfg, lowest_cfg, global_cfg,
                 selected_cities, excluded_cities, selected_dates,
@@ -1187,28 +941,21 @@ if st.session_state.scan_results is not None:
     if only_buy_now and not df.empty:
         df = df[df["TargetType"] == "MARKET_BUY"].copy()
 
+    # Mặc định duy nhất: Sắp xếp Gần Resolve nhất -> BUY NOW trước -> Giá khớp thấp trước
     if not df.empty:
         df["Priority"] = df["TargetType"].apply(lambda x: 0 if x == "MARKET_BUY" else 1)
-        if sort_mode == "Daily Yield (%/ngày) cao nhất":
-            df = df.sort_values(by=["DailyYield_Pct", "Priority", "SecondsUntilResolve"], ascending=[False, True, True])
-            sorted_cities = df.groupby("City")["DailyYield_Pct"].max().sort_values(ascending=False).index.tolist()
-        elif sort_mode == "Net ROI (%) cao nhất":
-            df = df.sort_values(by=["NetROI_Pct", "Priority", "SecondsUntilResolve"], ascending=[False, True, True])
-            sorted_cities = df.groupby("City")["NetROI_Pct"].max().sort_values(ascending=False).index.tolist()
-        else:
-            df = df.sort_values(by=["SecondsUntilResolve", "Priority", "DailyYield_Pct"], ascending=[True, True, False])
-            sorted_cities = (
-                df.groupby("City")
-                .agg({"SecondsUntilResolve": "min", "DailyYield_Pct": "max"})
-                .sort_values(by=["SecondsUntilResolve", "DailyYield_Pct"], ascending=[True, False])
-                .index.tolist()
-            )
+        df = df.sort_values(by=["SecondsUntilResolve", "Priority", "MatchedPrice"], ascending=[True, True, True])
+        sorted_cities = (
+            df.groupby("City")
+            .agg({"SecondsUntilResolve": "min", "MatchedPrice": "min"})
+            .sort_values(by=["SecondsUntilResolve", "MatchedPrice"], ascending=[True, True])
+            .index.tolist()
+        )
     else:
         sorted_cities = []
 
     matched_cities_count = len(sorted_cities)
 
-    # Phân loại chính xác thành phố không khớp (không còn báo đỏ giả do thiếu 1 nhánh lowest 404)
     log_df = pd.DataFrame(status_log) if status_log else pd.DataFrame(columns=["city", "type", "date", "state"])
     api_err_cities: list[str] = []
     no_mkt_cities: list[str] = []
@@ -1220,7 +967,7 @@ if st.session_state.scan_results is not None:
         states = set(sub_log["state"].tolist()) if not sub_log.empty else set()
         if "API_ERROR" in states:
             api_err_cities.append(c)
-        elif "FILTERED" in states or "CLOSED" in states or "EXPIRED" in states:
+        elif "FILTERED" in states or "CLOSED" in states:
             filtered_cities_list.append(c)
         else:
             no_mkt_cities.append(c)
@@ -1266,13 +1013,8 @@ if st.session_state.scan_results is not None:
     if not df.empty:
         for city_name in sorted_cities:
             city_results = df[df["City"] == city_name]
-            local_clk = city_results.iloc[0]["LocalClock"]
-            with st.container():
-                st.markdown(
-                    f"<div class='result-card'><div class='city-header'><span>{html.escape(city_name)}</span>"
-                    f"<span style='font-size:0.82rem; color:#9d8590; font-weight:normal;'>🕒 Local {local_clk}</span></div>",
-                    unsafe_allow_html=True,
-                )
+            with st.container(border=True):
+                st.markdown(f"<div class='pw-city-title'>{html.escape(city_name)}</div>", unsafe_allow_html=True)
 
                 for event_title in city_results["EventTitle"].unique():
                     event_markets = city_results[city_results["EventTitle"] == event_title]
@@ -1306,20 +1048,20 @@ if st.session_state.scan_results is not None:
                     if is_ordered:
                         title_color = "#3fb950"
                         badge = " &nbsp;<span style='background:#14472c; color:#3fb950; padding:2px 6px; border-radius:4px; font-size:0.74rem; font-weight:bold;'>🟢 ORDERED</span>"
-                        row_bg = "background-color:#0d2a1a; border:1px solid #3fb950;"
+                        row_class = "pw-row-ordered"
                     elif is_checked:
                         title_color = "#e3b341"
                         badge = " &nbsp;<span style='background:#3a2d0c; color:#e3b341; padding:2px 6px; border-radius:4px; font-size:0.74rem; font-weight:bold;'>🟡 CHECKED</span>"
-                        row_bg = "background-color:#211b0a; border:1px solid #e3b341;"
+                        row_class = "pw-row-checked"
                     else:
                         title_color = "#e6edf3"
                         badge = ""
-                        row_bg = "background-color:#170d12; border-bottom:1px solid #4a2335;"
+                        row_class = "pw-row-default"
 
-                    title_col, check_btn_col, order_btn_col = st.columns([4.2, 0.9, 0.9])
+                    title_col, check_btn_col, order_btn_col = st.columns([4.2, 0.9, 0.9], vertical_alignment="center")
                     with title_col:
                         st.markdown(
-                            f"<div style='color:{title_color}; font-size:0.94rem; margin:5px 0 6px; font-weight:bold;'>"
+                            f"<div style='color:{title_color}; font-size:0.94rem; margin:4px 0; font-weight:bold;'>"
                             f"{html.escape(event_title)}{time_tag}{exp_tag}{badge}</div>",
                             unsafe_allow_html=True,
                         )
@@ -1327,7 +1069,7 @@ if st.session_state.scan_results is not None:
                         st.button(
                             "Uncheck" if is_checked else "Checked ✔",
                             key=f"chk_{event_title}",
-                            on_click=ConfigManager.toggle_checked_status,
+                            on_click=StateManager.toggle_checked,
                             args=(event_title,),
                             use_container_width=True,
                         )
@@ -1335,18 +1077,15 @@ if st.session_state.scan_results is not None:
                         st.button(
                             "Cancel Order" if is_ordered else "Order 🚀",
                             key=f"btn_{event_title}",
-                            on_click=ConfigManager.toggle_ordered_status,
+                            on_click=StateManager.toggle_ordered,
                             args=(event_title,),
                             use_container_width=True,
                         )
 
-                    group_html, group_height = render_event_rows_html(event_markets, row_bg)
-                    st.components.v1.html(group_html, height=group_height)
-
-                st.markdown("</div>", unsafe_allow_html=True)
+                    st.markdown(build_event_rows_html(event_markets, row_class), unsafe_allow_html=True)
     else:
         st.warning("Không có market nào khớp điều kiện lọc.")
 
     st.markdown("[↑ Back to Top](#top)")
 else:
-    st.info("Chọn thành phố, ngày và bộ lọc, sau đó bấm 'Search Markets' để bắt đầu.")
+    st.info("Chọn Morning/Evening Cities rồi bấm '🔍 Search Markets' để bắt đầu.")
