@@ -1,16 +1,15 @@
-"""PolyWeather Limit Hunter v2.4 — Guarded Hybrid Peak & Exact Gap Edition.
-Nâng cấp từ v2.3:
-1. Vá triệt để bộ định giá đỉnh cho Gap Filter (Guarded Hybrid Order-Book Estimator):
-   - Spread hẹp (<= 10¢): lấy trung điểm CLOB trực tiếp.
-   - Spread rộng (> 10¢): tính Gamma kẹp trong [eff_yes_bid, eff_yes_ask]; đồng thời nếu sổ lệnh đạt đủ
-     4 chốt chặn thanh khoản thật 2 chiều (eff_yes_bid >= 3¢, vốn đặt bên Bid >= $2, eff_yes_ask <= 92¢,
-     spread <= 75¢) thì lấy max(clamped_gamma, midpoint) để bắt kịp cú nhảy giá METAR trước khi có khớp mới
-     nhưng vẫn chặn lệnh Ask treo ảo (95-99¢) ở các ô đuôi chết.
-2. Sửa công thức đếm GAP về đúng số ô nằm giữa 2 mốc nhiệt độ: max(0, |idx - ref_idx| - 1), giữ nguyên hành vi
-   chặn (chặn khi số ô ở giữa < gap_value) và đồng bộ mốc màu badge GAP.
-3. Giữ trọn bộ tính năng chuẩn từ v2.3: nút Checked ✔ trọn sự kiện, khớp vị thế OPEN theo token_id
-   (Data API v2 Cursor-only), hiển thị đích danh ô đang giữ trên tiêu đề, tự tô xanh chiều NO, cảnh báo đỏ chiều YES,
-   giao diện không iframe, 2 tập Morning/Evening Cities, mặc định Chỉ kèo vào luôn.
+"""PolyWeather Limit Hunter v2.5 — Zero-Bid Ghost Fix & Peak Transparency Edition.
+Vá lỗi nghiêm trọng phát hiện trên Houston Lowest 06/12 (49°F $0 Vol / Buy No -- bị Gamma báo 90%):
+1. Vá gốc get_bracket_prob_info():
+   - Khi một ô có spread rộng (> 10¢) nhưng KHÔNG CÓ người mua YES nào (eff_yes_bid == 0, tức Buy No --),
+     Gamma outcomePrices thường phản chiếu trực tiếp giá Ask treo 1 chiều (vd $0 Vol, Buy Yes 90¢ -> 90%).
+     Bản v2.5 ép các ô không có eff_yes_bid (ở spread > 10¢) về 0.0%, và chỉ tin Gamma khi vol > 0.
+2. Vá lỗi Fail-Open của Gap Filter:
+   - Khi bật Gap Filter mà cả sự kiện không có đỉnh nào có thanh khoản Bid thực (top_bracket_indices rỗng
+     hoặc max(eff_yes_bid) < 5¢), mặc định FAIL-CLOSED (chặn sự kiện thay vì thả lọt không lọc).
+3. Minh bạch điểm neo Gap ngay trên tiêu đề sự kiện:
+   - Hiển thị rõ `🎯 Đỉnh: ...` (các ô Top K mà tool đang lấy làm mốc đo GAP) để kiểm chứng bằng mắt trong 1 giây.
+   - Gắn cảnh báo `⚠️ Sổ thưa (ΣBid XX¢)` nếu tổng YES Bid toàn sự kiện < 30¢ (thị trường chưa định giá rõ).
 """
 from __future__ import annotations
 
@@ -31,7 +30,7 @@ import streamlit as st
 # ==========================================
 # CONSTANTS
 # ==========================================
-VERSION = "2.4"
+VERSION = "2.5"
 CONFIG_FILE = "config.json"
 GAMMA_URL = "https://gamma-api.polymarket.com/events/slug"
 CLOB_URL = "https://clob.polymarket.com"
@@ -132,7 +131,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
 
     "wallet_address": DEFAULT_WALLET,
     "max_event_cap_usd": 150.0,
-    "min_depth_usd": 5.0,
+    "min_depth_usd": 10.0,
     "only_buy_now": True,
 
     "selected_dates": ["Yesterday", "Today"],
@@ -411,16 +410,17 @@ class MarketScanner:
         return -1.0
 
     @classmethod
-    def get_bracket_prob(cls, m: dict[str, Any], books: dict[str, dict[str, Any]]) -> float:
+    def get_bracket_prob_info(cls, m: dict[str, Any], books: dict[str, dict[str, Any]]) -> tuple[float, float]:
         """
-        Guarded Hybrid Estimator cho xác suất YES (0..100):
+        Trả về (prob_pct: 0..100, eff_yes_bid_cents: 0..100).
+        Vá lỗi Houston 49°F ($0 Vol / Buy No -- / Gamma báo 90%):
         1. Spread hẹp (<= 10¢) hoặc sổ chéo: lấy trung điểm CLOB trực tiếp.
-        2. Tính Gamma outcomePrices/lastTradePrice kẹp trong biên sổ lệnh [eff_yes_bid, eff_yes_ask].
-        3. Khi spread rộng (> 10¢) nhưng đủ 4 chốt chặn 2 chiều thật:
-           - eff_yes_bid >= 3¢ (Buy No <= 97¢) & vốn đặt ở vùng >= 3¢ đạt >= $2 (loại bụi & đuôi chết),
-           - eff_yes_ask <= 92¢ (loại lệnh Ask troll treo 95-99¢),
-           - spread <= 75¢ (không phải sổ trống),
-           -> ưu tiên lấy max(clamped_gamma, midpoint) để bắt kịp cú nhảy giá METAR chưa kịp có khớp mới.
+        2. Spread rộng (> 10¢) nhưng KHÔNG có bất kỳ người mua YES nào (eff_yes_bid == 0, tức Buy No --):
+           không dùng Gamma outcomePrices (vì Gamma phản chiếu Ask 1 chiều) -> trả 0.0%.
+        3. Khi có eff_yes_bid > 0:
+           - Chỉ tin Gamma khi ô đó thực sự đã có volume giao dịch (vol > 0), và kẹp trong [eff_yes_bid, eff_yes_ask].
+           - Nếu qua đủ 4 rào chắn 2 chiều thật (eff_yes_bid >= 3¢, vốn đặt >= $2, eff_yes_ask <= 92¢, spread <= 75¢):
+             lấy max(clamped_gamma, midpoint) để bắt kịp cú nhảy giá METAR.
         """
         eff_yes_bid = 0.0
         eff_yes_ask = 1.0
@@ -457,22 +457,28 @@ class MarketScanner:
                     min((1.0 - p for p, _ in n_bids), default=1.0),
                 )
 
-                # Tổng vốn USD thực nằm ở phía mua YES >= 3¢ (hoặc bán NO <= 97¢)
                 bid_cap_ge3 = (
                     sum(p * sz for p, sz in y_bids if p >= 0.03)
                     + sum(p * sz for p, sz in n_asks if p <= 0.97)
                 )
 
                 if eff_yes_ask < eff_yes_bid or (eff_yes_ask - eff_yes_bid) <= 0.10:
-                    return ((eff_yes_bid + eff_yes_ask) / 2.0) * 100.0
+                    return ((eff_yes_bid + eff_yes_ask) / 2.0) * 100.0, eff_yes_bid * 100.0
         except Exception:
             pass
 
-        gamma_pct = cls._parse_outcome_yes_prob(m)
-        if gamma_pct < 0.0:
-            ltp = sf(m.get("lastTradePrice"), -1.0)
-            if 0.0 <= ltp <= 1.0:
-                gamma_pct = ltp * 100.0
+        # VÁ LỖI HOUSTON 49°F: Spread rộng (>10¢) mà eff_yes_bid == 0 (Buy No --) -> bỏ qua làm đỉnh
+        if eff_yes_bid <= 0.0:
+            return 0.0, 0.0
+
+        vol = sf(m.get("volumeNum") or m.get("volume"), 0.0)
+        gamma_pct = -1.0
+        if vol > 0.0:
+            gamma_pct = cls._parse_outcome_yes_prob(m)
+            if gamma_pct < 0.0:
+                ltp = sf(m.get("lastTradePrice"), -1.0)
+                if 0.0 <= ltp <= 1.0:
+                    gamma_pct = ltp * 100.0
 
         clamped = (
             max(eff_yes_bid, min(eff_yes_ask, gamma_pct / 100.0))
@@ -489,9 +495,9 @@ class MarketScanner:
         )
         if has_real_two_sided:
             mid = (eff_yes_bid + eff_yes_ask) / 2.0
-            return max(clamped, mid) * 100.0
+            return max(clamped, mid) * 100.0, eff_yes_bid * 100.0
 
-        return clamped * 100.0
+        return clamped * 100.0, eff_yes_bid * 100.0
 
     @staticmethod
     async def _request_json(
@@ -596,11 +602,30 @@ class MarketScanner:
 
             books = {str(b.get("asset_id")): b for b in books_data if isinstance(b, dict) and b.get("asset_id")}
 
-            probs = [(i, cls.get_bracket_prob(m, books)) for i, m in enumerate(sorted_markets)]
-            probs = [x for x in probs if x[1] > 0.0]
-            probs.sort(key=lambda x: x[1], reverse=True)
+            # Tính xác suất đỉnh & tổng YES Bid toàn sự kiện để kiểm tra độ định giá của thị trường
+            bracket_stats: list[tuple[int, float, float]] = []
+            sum_yes_bid_c = 0.0
+            max_yes_bid_c = 0.0
+            for i, m in enumerate(sorted_markets):
+                p_pct, yb_c = cls.get_bracket_prob_info(m, books)
+                sum_yes_bid_c += yb_c
+                if yb_c > max_yes_bid_c:
+                    max_yes_bid_c = yb_c
+                if p_pct > 0.0:
+                    bracket_stats.append((i, p_pct, yb_c))
+
+            bracket_stats.sort(key=lambda x: (x[1], x[2]), reverse=True)
             top_k = int(type_cfg.get("gap_top_k", 2))
-            top_bracket_indices = [x[0] for x in probs[:top_k]]
+            top_items = bracket_stats[:top_k]
+            top_bracket_indices = [x[0] for x in top_items]
+
+            # VÁ LỖI FAIL-OPEN: Nếu bật Gap Filter mà cả sự kiện không có ô nào có YES Bid >= 5¢ -> chặn an toàn
+            if type_cfg.get("gap_filter_enabled", True) and (not top_bracket_indices or max_yes_bid_c < 5.0):
+                status_log.append({"city": city["name"], "type": m_type, "date": date_info["display"], "state": "FILTERED"})
+                return
+
+            peak_labels = [f"{short_bracket_label(sorted_markets[i])} ({p:.0f}%)" for i, p, _ in top_items]
+            peak_summary = ", ".join(peak_labels)
 
             min_depth_usd = sf(global_cfg.get("min_depth_usd"), 0.0)
             ev_slug = str(event.get("slug", "")).strip()
@@ -650,11 +675,9 @@ class MarketScanner:
                 else:
                     spread_str = "Spread —"
 
-                # Đếm đúng số ô nằm giữa 2 mốc nhiệt độ: max(0, |idx - ref_idx| - 1)
-                # Điều kiện chặn < gap_value giữ nguyên hành vi lọc gốc (tương đương |idx - ref_idx| <= gap_value)
                 min_gap_dist = min((max(0, abs(idx - ref_idx) - 1) for ref_idx in top_bracket_indices), default=None)
-                if type_cfg.get("gap_filter_enabled", True) and min_gap_dist is not None:
-                    if min_gap_dist < int(type_cfg.get("gap_value", 4)):
+                if type_cfg.get("gap_filter_enabled", True):
+                    if min_gap_dist is None or min_gap_dist < int(type_cfg.get("gap_value", 4)):
                         continue
 
                 is_match = False
@@ -695,6 +718,8 @@ class MarketScanner:
                     "MatchedPrice": matched_price_c,
                     "TargetType": target_type,
                     "GapDist": min_gap_dist,
+                    "PeakSummary": peak_summary,
+                    "SumYesBidCents": sum_yes_bid_c,
                     "SecondsUntilResolve": secs_left,
                     "TimeLeftDisplay": time_disp,
                     "Held_NO_USD": held_no_usd,
@@ -1131,6 +1156,8 @@ if st.session_state.scan_results is not None:
                     ev_yes_usd = sf(first_row.get("Event_YES_Open_USD"))
                     ev_no_txt = html.escape(str(first_row.get("Event_Held_NO_Text") or ""))
                     ev_yes_txt = html.escape(str(first_row.get("Event_Held_YES_Text") or ""))
+                    peak_txt = html.escape(str(first_row.get("PeakSummary") or ""))
+                    sum_yb_c = sf(first_row.get("SumYesBidCents"), 100.0)
 
                     if time_left_str:
                         t_style = (
@@ -1141,6 +1168,17 @@ if st.session_state.scan_results is not None:
                         time_tag = f" &nbsp;<span style='{t_style} padding:2px 7px; border-radius:4px; font-size:0.74rem; font-weight:bold;'>⏳ {time_left_str}</span>"
                     else:
                         time_tag = ""
+
+                    peak_tag = (
+                        f" &nbsp;<span style='background:#182436; color:#93c5fd; padding:2px 7px; border-radius:4px; font-size:0.74rem; font-weight:bold; border:1px solid #3b82f6;'>🎯 Đỉnh: {peak_txt}</span>"
+                        if peak_txt
+                        else ""
+                    )
+                    thin_tag = (
+                        f" &nbsp;<span style='background:#3b1f0b; color:#fb923c; padding:2px 7px; border-radius:4px; font-size:0.74rem; font-weight:bold; border:1px solid #f97316;'>⚠️ Sổ thưa (ΣBid {sum_yb_c:.0f}¢)</span>"
+                        if sum_yb_c < 30.0
+                        else ""
+                    )
 
                     is_auto_held = ev_no_usd > 0.01
                     is_manual_ordered = event_title in st.session_state.ordered_markets
@@ -1185,7 +1223,7 @@ if st.session_state.scan_results is not None:
                     with title_col:
                         st.markdown(
                             f"<div style='color:{title_color}; font-size:0.94rem; margin:4px 0; font-weight:bold;'>"
-                            f"{html.escape(event_title)}{time_tag}{status_badges}</div>",
+                            f"{html.escape(event_title)}{time_tag}{peak_tag}{thin_tag}{status_badges}</div>",
                             unsafe_allow_html=True,
                         )
                     with check_btn_col:
