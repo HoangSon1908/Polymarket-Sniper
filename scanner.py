@@ -132,7 +132,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
 
     "wallet_address": DEFAULT_WALLET,
     "max_event_cap_usd": 150.0,
-    "min_depth_usd": 10.0,
+    "min_depth_usd": 5.0,
     "only_buy_now": True,
 
     "selected_dates": ["Yesterday", "Today"],
