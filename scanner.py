@@ -1,11 +1,16 @@
-"""PolyWeather Limit Hunter v2.3 — Clean Event-Check & Exact Bracket Holding Edition.
-Nâng cấp từ v2.1 & v2.2 theo phản hồi thực tế:
-1. Bỏ cơ chế tự check bằng CSS :visited -> giữ lại nút 'Checked ✔' thủ công (đánh dấu vàng trọn sự kiện rõ ràng, không phụ thuộc trình duyệt).
-2. Khớp vị thế OPEN trực tiếp theo token_id (Polymarket Data API v2 Cursor-only), tách rõ NO và YES:
-   - Hiển thị ĐÍCH DANH các ô nhiệt độ đang giữ ngay trên tiêu đề sự kiện (kể cả khi ô đó không nằm trong danh sách quét ra),
-     ví dụ: '🟢 HOLDING $83.7 • 2°C or below' hoặc '⚠️ VƯỢT TRẦN $191.8 • 8°C ($92), 9°C ($100)'.
-   - Tự động tô xanh toàn sự kiện khi ví đang giữ chiều NO; cảnh báo đỏ '⚠️ HOLD YES $XX • ...' nếu đang giữ chiều YES.
-3. Giữ nguyên giao diện tinh gọn không iframe, 2 tập Morning/Evening Cities, mặc định Chỉ kèo vào luôn, badge GAP nổi bật và nút Mở ↗.
+"""PolyWeather Limit Hunter v2.4 — Guarded Hybrid Peak & Exact Gap Edition.
+Nâng cấp từ v2.3:
+1. Vá triệt để bộ định giá đỉnh cho Gap Filter (Guarded Hybrid Order-Book Estimator):
+   - Spread hẹp (<= 10¢): lấy trung điểm CLOB trực tiếp.
+   - Spread rộng (> 10¢): tính Gamma kẹp trong [eff_yes_bid, eff_yes_ask]; đồng thời nếu sổ lệnh đạt đủ
+     4 chốt chặn thanh khoản thật 2 chiều (eff_yes_bid >= 3¢, vốn đặt bên Bid >= $2, eff_yes_ask <= 92¢,
+     spread <= 75¢) thì lấy max(clamped_gamma, midpoint) để bắt kịp cú nhảy giá METAR trước khi có khớp mới
+     nhưng vẫn chặn lệnh Ask treo ảo (95-99¢) ở các ô đuôi chết.
+2. Sửa công thức đếm GAP về đúng số ô nằm giữa 2 mốc nhiệt độ: max(0, |idx - ref_idx| - 1), giữ nguyên hành vi
+   chặn (chặn khi số ô ở giữa < gap_value) và đồng bộ mốc màu badge GAP.
+3. Giữ trọn bộ tính năng chuẩn từ v2.3: nút Checked ✔ trọn sự kiện, khớp vị thế OPEN theo token_id
+   (Data API v2 Cursor-only), hiển thị đích danh ô đang giữ trên tiêu đề, tự tô xanh chiều NO, cảnh báo đỏ chiều YES,
+   giao diện không iframe, 2 tập Morning/Evening Cities, mặc định Chỉ kèo vào luôn.
 """
 from __future__ import annotations
 
@@ -26,7 +31,7 @@ import streamlit as st
 # ==========================================
 # CONSTANTS
 # ==========================================
-VERSION = "2.3"
+VERSION = "2.4"
 CONFIG_FILE = "config.json"
 GAMMA_URL = "https://gamma-api.polymarket.com/events/slug"
 CLOB_URL = "https://clob.polymarket.com"
@@ -407,30 +412,86 @@ class MarketScanner:
 
     @classmethod
     def get_bracket_prob(cls, m: dict[str, Any], books: dict[str, dict[str, Any]]) -> float:
-        """Hợp nhất sổ lệnh bù nhau YES & NO trước khi chấm xác suất đỉnh cho Gap Filter."""
+        """
+        Guarded Hybrid Estimator cho xác suất YES (0..100):
+        1. Spread hẹp (<= 10¢) hoặc sổ chéo: lấy trung điểm CLOB trực tiếp.
+        2. Tính Gamma outcomePrices/lastTradePrice kẹp trong biên sổ lệnh [eff_yes_bid, eff_yes_ask].
+        3. Khi spread rộng (> 10¢) nhưng đủ 4 chốt chặn 2 chiều thật:
+           - eff_yes_bid >= 3¢ (Buy No <= 97¢) & vốn đặt ở vùng >= 3¢ đạt >= $2 (loại bụi & đuôi chết),
+           - eff_yes_ask <= 92¢ (loại lệnh Ask troll treo 95-99¢),
+           - spread <= 75¢ (không phải sổ trống),
+           -> ưu tiên lấy max(clamped_gamma, midpoint) để bắt kịp cú nhảy giá METAR chưa kịp có khớp mới.
+        """
+        eff_yes_bid = 0.0
+        eff_yes_ask = 1.0
+        bid_cap_ge3 = 0.0
         try:
             tokens = json.loads(m.get("clobTokenIds", "[]"))
             if len(tokens) >= 2:
                 yes_book = books.get(tokens[0], {})
                 no_book = books.get(tokens[1], {})
 
-                y_bids = [p for b in yes_book.get("bids", []) if 0.0 < (p := sf(b.get("price"), -1.0)) < 1.0]
-                y_asks = [p for a in yes_book.get("asks", []) if 0.0 < (p := sf(a.get("price"), -1.0)) < 1.0]
-                n_bids = [p for b in no_book.get("bids", []) if 0.0 < (p := sf(b.get("price"), -1.0)) < 1.0]
-                n_asks = [p for a in no_book.get("asks", []) if 0.0 < (p := sf(a.get("price"), -1.0)) < 1.0]
+                y_bids = [
+                    (p, sz) for b in (yes_book.get("bids", []) or [])
+                    if 0.0 < (p := sf(b.get("price"), -1.0)) < 1.0 and (sz := sf(b.get("size"), 0.0)) > 0.0
+                ]
+                y_asks = [
+                    (p, sz) for a in (yes_book.get("asks", []) or [])
+                    if 0.0 < (p := sf(a.get("price"), -1.0)) < 1.0 and (sz := sf(a.get("size"), 0.0)) > 0.0
+                ]
+                n_bids = [
+                    (p, sz) for b in (no_book.get("bids", []) or [])
+                    if 0.0 < (p := sf(b.get("price"), -1.0)) < 1.0 and (sz := sf(b.get("size"), 0.0)) > 0.0
+                ]
+                n_asks = [
+                    (p, sz) for a in (no_book.get("asks", []) or [])
+                    if 0.0 < (p := sf(a.get("price"), -1.0)) < 1.0 and (sz := sf(a.get("size"), 0.0)) > 0.0
+                ]
 
-                eff_yes_bid = max(max(y_bids) if y_bids else 0.0, (1.0 - min(n_asks)) if n_asks else 0.0)
-                eff_yes_ask = min(min(y_asks) if y_asks else 1.0, (1.0 - max(n_bids)) if n_bids else 1.0)
+                eff_yes_bid = max(
+                    max((p for p, _ in y_bids), default=0.0),
+                    max((1.0 - p for p, _ in n_asks), default=0.0),
+                )
+                eff_yes_ask = min(
+                    min((p for p, _ in y_asks), default=1.0),
+                    min((1.0 - p for p, _ in n_bids), default=1.0),
+                )
 
-                if eff_yes_bid > 0.0 and eff_yes_ask >= eff_yes_bid and (eff_yes_ask - eff_yes_bid) <= 0.25:
+                # Tổng vốn USD thực nằm ở phía mua YES >= 3¢ (hoặc bán NO <= 97¢)
+                bid_cap_ge3 = (
+                    sum(p * sz for p, sz in y_bids if p >= 0.03)
+                    + sum(p * sz for p, sz in n_asks if p <= 0.97)
+                )
+
+                if eff_yes_ask < eff_yes_bid or (eff_yes_ask - eff_yes_bid) <= 0.10:
                     return ((eff_yes_bid + eff_yes_ask) / 2.0) * 100.0
-                if eff_yes_bid > 0.0:
-                    return eff_yes_bid * 100.0
         except Exception:
             pass
 
-        gamma_p = cls._parse_outcome_yes_prob(m)
-        return gamma_p if gamma_p >= 0.0 else 0.0
+        gamma_pct = cls._parse_outcome_yes_prob(m)
+        if gamma_pct < 0.0:
+            ltp = sf(m.get("lastTradePrice"), -1.0)
+            if 0.0 <= ltp <= 1.0:
+                gamma_pct = ltp * 100.0
+
+        clamped = (
+            max(eff_yes_bid, min(eff_yes_ask, gamma_pct / 100.0))
+            if gamma_pct >= 0.0
+            else eff_yes_bid
+        )
+
+        spread = eff_yes_ask - eff_yes_bid
+        has_real_two_sided = (
+            (eff_yes_bid >= 0.03)
+            and (bid_cap_ge3 >= 2.0)
+            and (eff_yes_ask <= 0.92)
+            and (spread <= 0.75)
+        )
+        if has_real_two_sided:
+            mid = (eff_yes_bid + eff_yes_ask) / 2.0
+            return max(clamped, mid) * 100.0
+
+        return clamped * 100.0
 
     @staticmethod
     async def _request_json(
@@ -514,7 +575,6 @@ class MarketScanner:
                 market_tokens[str(m.get("id"))] = (yes_id, no_id)
                 book_reqs.extend([{"token_id": yes_id}, {"token_id": no_id}])
 
-                # Ghi nhận ĐÍCH DANH từng ô nhiệt độ đang giữ trong sự kiện (theo thứ tự nhiệt độ)
                 lbl = short_bracket_label(m)
                 if no_id in wallet_tokens:
                     c_no = wallet_tokens[no_id]["cost"]
@@ -590,9 +650,11 @@ class MarketScanner:
                 else:
                     spread_str = "Spread —"
 
-                min_gap_dist = min((abs(idx - ref_idx) for ref_idx in top_bracket_indices), default=None)
+                # Đếm đúng số ô nằm giữa 2 mốc nhiệt độ: max(0, |idx - ref_idx| - 1)
+                # Điều kiện chặn < gap_value giữ nguyên hành vi lọc gốc (tương đương |idx - ref_idx| <= gap_value)
+                min_gap_dist = min((max(0, abs(idx - ref_idx) - 1) for ref_idx in top_bracket_indices), default=None)
                 if type_cfg.get("gap_filter_enabled", True) and min_gap_dist is not None:
-                    if min_gap_dist <= int(type_cfg.get("gap_value", 4)):
+                    if min_gap_dist < int(type_cfg.get("gap_value", 4)):
                         continue
 
                 is_match = False
@@ -718,7 +780,7 @@ def build_event_rows_html(event_markets: pd.DataFrame, row_class: str) -> str:
         gap_tag = ""
         if pd.notna(row.get("GapDist")):
             g = int(row["GapDist"])
-            gap_cls = "pw-tag-gap-high" if g >= 5 else ("pw-tag-gap-mid" if g == 4 else "pw-tag-gap-low")
+            gap_cls = "pw-tag-gap-high" if g >= 4 else ("pw-tag-gap-mid" if g == 3 else "pw-tag-gap-low")
             gap_tag = f"<span class='pw-tag {gap_cls}'>📏 GAP {g}</span>"
 
         held_no_tag = (
@@ -886,7 +948,7 @@ with st.container(border=True):
                 h_gap_top_k = st.number_input("Top K H", min_value=1, max_value=5, value=int(DEFAULT_CONFIG["h_gap_top_k"]), step=1, label_visibility="collapsed", key="num_h_top_k", disabled=not scan_highest)
             with h_g3:
                 h_gap_value = st.number_input("Gap Val H", min_value=1, max_value=10, value=int(DEFAULT_CONFIG["h_gap_value"]), step=1, label_visibility="collapsed", key="num_h_gap", disabled=not scan_highest)
-            st.markdown(f"<p style='color:#9d8590; font-size:0.72rem; margin-top:-6px; margin-bottom:0;'>Né ±{int(h_gap_value)} ô từ Top {int(h_gap_top_k)} đỉnh xác suất</p>", unsafe_allow_html=True)
+            st.markdown(f"<p style='color:#9d8590; font-size:0.72rem; margin-top:-6px; margin-bottom:0;'>Cần tối thiểu {int(h_gap_value)} ô nằm giữa Top {int(h_gap_top_k)} đỉnh</p>", unsafe_allow_html=True)
 
     with col_low:
         with st.container(border=True):
@@ -908,7 +970,7 @@ with st.container(border=True):
                 l_gap_top_k = st.number_input("Top K L", min_value=1, max_value=5, value=int(DEFAULT_CONFIG["l_gap_top_k"]), step=1, label_visibility="collapsed", key="num_l_top_k", disabled=not scan_lowest)
             with l_g3:
                 l_gap_value = st.number_input("Gap Val L", min_value=1, max_value=10, value=int(DEFAULT_CONFIG["l_gap_value"]), step=1, label_visibility="collapsed", key="num_l_gap", disabled=not scan_lowest)
-            st.markdown(f"<p style='color:#9d8590; font-size:0.72rem; margin-top:-6px; margin-bottom:0;'>Né ±{int(l_gap_value)} ô từ Top {int(l_gap_top_k)} đỉnh xác suất</p>", unsafe_allow_html=True)
+            st.markdown(f"<p style='color:#9d8590; font-size:0.72rem; margin-top:-6px; margin-bottom:0;'>Cần tối thiểu {int(l_gap_value)} ô nằm giữa Top {int(l_gap_top_k)} đỉnh</p>", unsafe_allow_html=True)
 
     with st.expander("🛡️ Đồng bộ ví OPEN & Thanh khoản USD", expanded=False):
         r1, r2, r3 = st.columns([2.6, 1.2, 1.2])
@@ -1012,7 +1074,6 @@ if st.session_state.scan_results is not None:
         else:
             no_mkt_cities.append(c)
 
-    # Gộp danh sách sự kiện đang HOLD NO từ ví + đánh dấu Order thủ công
     auto_held_titles: set[str] = set()
     if not df.empty:
         auto_held_titles = set(df.loc[df["Event_NO_Open_USD"] > 0.01, "EventTitle"].unique().tolist())
