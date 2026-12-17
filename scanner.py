@@ -123,9 +123,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
 
     "scan_lowest": True,
     "l_filter_no": True,
-    "l_min_p_no": 95.0,
+    "l_min_p_no": 99.1,
     "l_max_p_no": 99.9,
-    "l_gap_filter_enabled": True,
+    "l_gap_filter_enabled": False,
     "l_gap_top_k": 1,
     "l_gap_value": 3,
 
